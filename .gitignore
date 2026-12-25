@@ -1,0 +1,9 @@
+venv/
+__pycache__/
+*.pyc
+chrome_profile/
+inspect_dump.json
+progress.json
+runner.log
+lesson_context.txt
+*.tmp

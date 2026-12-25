@@ -1,0 +1,20 @@
+{
+  "context_container": null,
+  "question_container": "[id='question-wrapper']",
+  "question_text": "h2",
+  "question_image": null,
+  "options": "input[type='radio'] + label",
+  "option_text": null,
+  "checkbox_options": "input[type='checkbox'] + label, label:has(input[type='checkbox']), [role='checkbox']",
+  "select_inputs": "select",
+  "fill_blank_inputs": "input[type='text'], input:not([type]), textarea",
+  "next_button": "button:has-text('Suivant'), button:has-text('Next'), button:has-text('Continuer')",
+  "submit_button": "button:has-text('Valider'), button:has-text('Terminer'), button:has-text('Submit'), button[type='submit']",
+  "result_screen": "[data-testid='your-grade'], .result-screen, .score-summary, [data-testid='result']",
+  "next_form_button": "button:has-text('Exercice suivant'), a:has-text('Exercice suivant'), button:has-text('Activité suivante'), a:has-text('Activité suivante'), button:has-text('S\\'entraîner'), a:has-text('S\\'entraîner'), button:has-text('Passer à l\\'exercice'), button:has-text('Suivant'), a:has-text('Suivant'), button:has-text('Continuer'), a:has-text('Continuer'), button:has-text('Démarrer'), button:has-text('Commencer')",
+  "audio_tag": "audio",
+  "audio_play_button": null,
+  "transcript_toggle": "[data-testid='transcript-toggle'], button:has-text('Voir le transcript'), button:has-text('Transcript'), button:has-text('Script'), button:has-text('Transcription')",
+  "transcript_container": "[data-testid='modal-content'], [data-testid='modal'], [role='dialog'], [aria-modal='true']",
+  "transcript_close_button": "[data-testid='modal'] button, [role='dialog'] button:has-text('×'), [role='dialog'] button[aria-label*='close' i], [role='dialog'] button[aria-label*='fermer' i]"
+}

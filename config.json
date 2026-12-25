@@ -1,0 +1,72 @@
+{
+  "cdp_url": "http://127.0.0.1:9222",
+  "llm": {
+    "base_url": "http://127.0.0.1:1234/v1",
+    "fallback_urls": [
+      "http://127.0.0.1:1235/v1"
+    ],
+    "api_key": "lm-studio",
+    "model": null,
+    "temperature": 0.0,
+    "max_tokens": 600,
+    "disable_reasoning": true,
+    "timeout_sec": 90,
+    "max_retries": 3
+  },
+  "orchestrator": {
+    "project_dir": "",
+    "api_url": "http://127.0.0.1:1235/v1",
+    "context_length": 16384,
+    "vision": false,
+    "gguf_override": "",
+    "stop_engine_on_exit": false
+  },
+  "pacing": {
+    "default_profile": "long",
+    "profiles": {
+      "long": {
+        "min_duration_sec": 345,
+        "max_duration_sec": 525,
+        "estimated_steps_per_form": 10
+      },
+      "short": {
+        "min_duration_sec": 80,
+        "max_duration_sec": 165,
+        "estimated_steps_per_form": 5
+      }
+    },
+    "keepalive_interval_sec": 20,
+    "action_jitter_min_sec": 0.6,
+    "action_jitter_max_sec": 1.8,
+    "lesson_read_min_sec": 15,
+    "lesson_read_max_sec": 35,
+    "activity_validation_min_sec": 35,
+    "activity_validation_max_wait_sec": 240,
+    "post_validation_wait_min_sec": 5,
+    "post_validation_wait_max_sec": 8,
+    "result_pause_min_sec": 6,
+    "result_pause_max_sec": 10
+  },
+  "session": {
+    "max_session_min": 120,
+    "progress_file": "progress.json",
+    "lesson_context_file": "lesson_context.txt",
+    "element_timeout_ms": 10000,
+    "result_timeout_ms": 15000,
+    "stall_recovery_sec": 30
+  },
+  "audio": {
+    "enabled": true,
+    "language": "en",
+    "threads": 6,
+    "timeout_sec": 90,
+    "whisper_cli_path": null,
+    "whisper_model_path": null,
+    "ffmpeg_path": null
+  },
+  "inspect": {
+    "output_file": "inspect_dump.json",
+    "xhr_capture_sec": 15,
+    "max_body_chars": 2000
+  }
+}

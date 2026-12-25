@@ -1,0 +1,506 @@
+"""Transcription audio 100 % locale (whisper.cpp + ffmpeg) quand aucune transcription texte n'est affichée.
+
+Capture le flux audio d'une page (<audio src>, <source>, blob:, ou réponse réseau audio/*),
+convertit en WAV 16 kHz mono via ffmpeg, puis transcrit sur CPU via whisper-cli.exe (-ng)
+sans consommer de VRAM (zéro conflit avec le LLM local sur GPU).
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+
+from playwright.sync_api import Page, Response
+
+logger = logging.getLogger("qcm_runner.audio")
+
+_AUDIO_EXT_RE = re.compile(r"\.(?:mp3|wav|m4a|ogg|oga|opus|aac|flac|webm)(?:$|[?#])", re.IGNORECASE)
+_AUDIO_MIME_RE = re.compile(r"^audio/|^application/ogg", re.IGNORECASE)
+
+_DEFAULT_WHISPER_CLI_CANDIDATES = (
+    Path.home() / "AppData" / "Local" / "Programs" / "whisper.cpp" / "whisper-cli.exe",
+    Path(r"C:\Program Files\whisper.cpp\whisper-cli.exe"),
+)
+
+_DEFAULT_MODEL_DIRS = (
+    Path.home() / "AppData" / "Local" / "Programs" / "whisper.cpp" / "models",
+    Path(r"C:\Program Files\whisper.cpp\models"),
+)
+
+# Préfère un modèle plus précis s'il est disponible dans models/, sinon ggml-base.bin
+_PREFERRED_MODEL_NAMES = (
+    "ggml-medium.en.bin",
+    "ggml-medium.bin",
+    "ggml-small.en.bin",
+    "ggml-small.bin",
+    "ggml-base.en.bin",
+    "ggml-base.bin",
+    "ggml-tiny.en.bin",
+    "ggml-tiny.bin",
+)
+
+_EXTRACT_AUDIO_URLS_JS = """
+(audioSel) => {
+  const nodes = Array.from(document.querySelectorAll(audioSel || 'audio'));
+  const urls = [];
+  const seen = new Set();
+  for (const el of nodes) {
+    const candidates = [
+      el.currentSrc,
+      el.getAttribute('src'),
+      ...Array.from(el.querySelectorAll('source')).map(s => s.getAttribute('src') || s.src),
+    ];
+    for (const raw of candidates) {
+      if (!raw || typeof raw !== 'string') continue;
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.startsWith('data:audio/wav;base64,UklGRiQ')) continue;
+      let resolved = trimmed;
+      if (!trimmed.startsWith('blob:') && !trimmed.startsWith('data:')) {
+        try { resolved = new URL(trimmed, window.location.href).href; } catch (e) {}
+      }
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        urls.push(resolved);
+      }
+    }
+  }
+  return { count: nodes.length, urls };
+}
+"""
+
+_FETCH_IN_PAGE_B64_JS = """
+async (url) => {
+  try {
+    const resp = await fetch(url, { credentials: 'include' });
+    if (!resp.ok) return null;
+    const buf = await resp.arrayBuffer();
+    if (!buf || buf.byteLength < 1024) return null;
+    const bytes = new Uint8Array(buf);
+    const chunkSize = 0x8000;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+    }
+    return {
+      b64: btoa(binary),
+      mime: resp.headers.get('content-type') || '',
+      size: bytes.length,
+    };
+  } catch (e) {
+    return null;
+  }
+}
+"""
+
+
+def find_whisper_cli(explicit_path: str | None = None) -> Path | None:
+    if explicit_path:
+        p = Path(explicit_path)
+        if p.exists():
+            return p
+    which = shutil.which("whisper-cli") or shutil.which("whisper-cli.exe")
+    if which:
+        return Path(which)
+    for cand in _DEFAULT_WHISPER_CLI_CANDIDATES:
+        if cand.exists():
+            return cand
+    return None
+
+
+def find_whisper_model(explicit_path: str | None = None, cli_path: Path | None = None) -> Path | None:
+    if explicit_path:
+        p = Path(explicit_path)
+        if p.exists():
+            return p
+    search_dirs: list[Path] = []
+    if cli_path is not None:
+        search_dirs.append(cli_path.parent / "models")
+    search_dirs.extend(_DEFAULT_MODEL_DIRS)
+
+    for d in search_dirs:
+        if not d.exists():
+            continue
+        for name in _PREFERRED_MODEL_NAMES:
+            cand = d / name
+            if cand.exists() and cand.stat().st_size > 1_000_000:
+                return cand
+        bins = sorted(d.glob("ggml-*.bin"), key=lambda x: x.stat().st_size, reverse=True)
+        if bins:
+            return bins[0]
+    return None
+
+
+def find_ffmpeg(explicit_path: str | None = None) -> Path | None:
+    if explicit_path:
+        p = Path(explicit_path)
+        if p.exists():
+            return p
+    which = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe")
+    if which:
+        return Path(which)
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        winget_root = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
+        if winget_root.exists():
+            for match in winget_root.glob("Gyan.FFmpeg*/**/ffmpeg.exe"):
+                if match.exists():
+                    return match
+    return None
+
+
+class AudioNetworkSniffer:
+    """Intercepte discrètement les réponses réseau audio/* chargées par la page active."""
+
+    def __init__(self, max_items: int = 8, max_bytes: int = 25 * 1024 * 1024) -> None:
+        self._max_items = max_items
+        self._max_bytes = max_bytes
+        self._cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+        self._attached = False
+
+    def attach(self, page: Page) -> None:
+        if self._attached:
+            return
+        page.on("response", self._on_response)
+        self._attached = True
+
+    def clear(self) -> None:
+        self._cache.clear()
+
+    def _on_response(self, response: Response) -> None:
+        try:
+            if response.status < 200 or response.status >= 300:
+                return
+            url = response.url or ""
+            ctype = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+            if not (_AUDIO_MIME_RE.match(ctype) or _AUDIO_EXT_RE.search(url)):
+                return
+            body = response.body()
+            if not body or len(body) < 2048 or len(body) > self._max_bytes:
+                return
+            self._cache[url] = (body, ctype or "audio/mpeg")
+            self._cache.move_to_end(url)
+            while len(self._cache) > self._max_items:
+                self._cache.popitem(last=False)
+            logger.debug("Audio réseau capturé (%d octets, %s) : %s", len(body), ctype, url[:90])
+        except Exception:
+            pass
+
+    def get(self, url: str) -> tuple[bytes, str] | None:
+        if url in self._cache:
+            return self._cache[url]
+        return None
+
+    def latest_all(self) -> list[tuple[str, bytes, str]]:
+        return [(u, b, m) for u, (b, m) in self._cache.items()]
+
+
+def _ext_from_mime_or_url(mime: str, url: str) -> str:
+    low_m = (mime or "").lower()
+    if "wav" in low_m:
+        return ".wav"
+    if "ogg" in low_m or "opus" in low_m:
+        return ".ogg"
+    if "mp4" in low_m or "m4a" in low_m or "aac" in low_m:
+        return ".m4a"
+    if "webm" in low_m:
+        return ".webm"
+    if "flac" in low_m:
+        return ".flac"
+    m = _AUDIO_EXT_RE.search(url or "")
+    if m:
+        ext = m.group(0).split("?")[0].split("#")[0].lower()
+        if ext.startswith("."):
+            return ext
+    return ".mp3"
+
+
+class LocalAudioTranscriber:
+    """Transcrit les pistes <audio> d'une page en texte via ffmpeg + whisper-cli.exe (CPU, 0 VRAM)."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        whisper_cli_path: str | None = None,
+        whisper_model_path: str | None = None,
+        ffmpeg_path: str | None = None,
+        language: str = "en",
+        threads: int = 6,
+        timeout_sec: float = 90.0,
+    ) -> None:
+        self.enabled = enabled
+        self.language = (language or "en").strip()
+        self.threads = max(1, int(threads))
+        self.timeout_sec = max(15.0, float(timeout_sec))
+
+        self.whisper_cli = find_whisper_cli(whisper_cli_path)
+        self.whisper_model = find_whisper_model(whisper_model_path, cli_path=self.whisper_cli)
+        self.ffmpeg = find_ffmpeg(ffmpeg_path)
+        self._text_cache: dict[str, str] = {}
+
+    @property
+    def is_available(self) -> bool:
+        return bool(self.enabled and self.whisper_cli and self.whisper_model)
+
+    def status_summary(self) -> str:
+        if not self.enabled:
+            return "désactivé"
+        if not self.whisper_cli or not self.whisper_model:
+            return (
+                f"indisponible (whisper-cli={self.whisper_cli or 'absent'}, "
+                f"modèle={self.whisper_model or 'absent'})"
+            )
+        return (
+            f"prêt ({self.whisper_cli.name} + {self.whisper_model.name}, "
+            f"ffmpeg={'oui' if self.ffmpeg else 'non'}, lang={self.language}, CPU 0 VRAM)"
+        )
+
+    def transcribe_bytes(self, audio_bytes: bytes, *, mime: str = "", source_url: str = "") -> str:
+        """Convertit `audio_bytes` en WAV 16 kHz mono (si ffmpeg dispo) et transcrit via whisper-cli."""
+        if not self.is_available or not audio_bytes or len(audio_bytes) < 1024:
+            return ""
+
+        digest = hashlib.sha256(audio_bytes).hexdigest()
+        if digest in self._text_cache:
+            logger.info("[AUDIO->TEXT] Transcription réutilisée depuis le cache (%d caractères).", len(self._text_cache[digest]))
+            return self._text_cache[digest]
+
+        t0 = time.monotonic()
+        ext = _ext_from_mime_or_url(mime, source_url)
+
+        with tempfile.TemporaryDirectory(prefix="qcm_audio_") as tmp_dir:
+            tmp = Path(tmp_dir)
+            raw_path = tmp / f"input{ext}"
+            raw_path.write_bytes(audio_bytes)
+            wav_path = tmp / "audio_16k.wav"
+
+            whisper_input = raw_path
+            if self.ffmpeg is not None:
+                ff_cmd = [
+                    str(self.ffmpeg),
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(raw_path),
+                    "-ar",
+                    "16000",
+                    "-ac",
+                    "1",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(wav_path),
+                ]
+                ff_res = subprocess.run(
+                    ff_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=min(45.0, self.timeout_sec),
+                    check=False,
+                )
+                if ff_res.returncode == 0 and wav_path.exists() and wav_path.stat().st_size > 1024:
+                    whisper_input = wav_path
+                else:
+                    logger.warning(
+                        "[AUDIO->TEXT] Conversion ffmpeg échouée (rc=%s : %s) -> essai direct sur %s.",
+                        ff_res.returncode,
+                        (ff_res.stderr or "").strip()[:160],
+                        raw_path.name,
+                    )
+
+            out_prefix = tmp / "transcript_out"
+            cmd = [
+                str(self.whisper_cli),
+                "-m",
+                str(self.whisper_model),
+                "-l",
+                self.language,
+                "-t",
+                str(self.threads),
+                "-ng",  # CPU uniquement -> 0 VRAM utilisée, aucun conflit avec LM Studio / Orchestrator
+                "-nt",
+                "-np",
+                "-sns",
+                "-otxt",
+                "-of",
+                str(out_prefix),
+                "-f",
+                str(whisper_input),
+            ]
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout_sec,
+                check=False,
+            )
+
+            txt_file = out_prefix.with_suffix(".txt")
+            raw_text = ""
+            if txt_file.exists():
+                raw_text = txt_file.read_text(encoding="utf-8", errors="replace")
+            elif res.stdout:
+                raw_text = res.stdout
+
+            if res.returncode != 0 and not raw_text.strip():
+                logger.warning(
+                    "[AUDIO->TEXT] whisper-cli échoué (rc=%s) : %s",
+                    res.returncode,
+                    (res.stderr or "").strip()[:200],
+                )
+                return ""
+
+        cleaned_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+        # Filtre les artefacts classiques de silence Whisper
+        cleaned_lines = [
+            ln for ln in cleaned_lines if not re.fullmatch(r"\[(?:BLANK_AUDIO|MUSIC|SILENCE|NOISE)\]", ln, re.IGNORECASE)
+        ]
+        text = "\n".join(cleaned_lines).strip()
+        elapsed = time.monotonic() - t0
+        if text:
+            self._text_cache[digest] = text
+            logger.info(
+                "[AUDIO->TEXT] Transcription locale Whisper (%s) réussie : %d caractères en %.2fs.",
+                self.whisper_model.name if self.whisper_model else "whisper",
+                len(text),
+                elapsed,
+            )
+        else:
+            logger.warning("[AUDIO->TEXT] Whisper a renvoyé une transcription vide après %.2fs.", elapsed)
+        return text
+
+    def _download_audio_url(
+        self, page: Page, url: str, sniffer: AudioNetworkSniffer | None = None
+    ) -> tuple[bytes, str] | None:
+        if sniffer is not None:
+            hit = sniffer.get(url)
+            if hit is not None:
+                return hit
+
+        if url.startswith("data:"):
+            try:
+                header, payload = url.split(",", 1)
+                mime = header.split(";")[0].replace("data:", "")
+                data = base64.b64decode(payload)
+                if len(data) >= 1024:
+                    return data, mime
+            except Exception:
+                return None
+
+        # 1. Fetch dans le contexte page (gère les URLs blob: ET les cookies de session)
+        try:
+            fetched = page.evaluate(_FETCH_IN_PAGE_B64_JS, url)
+            if isinstance(fetched, dict) and fetched.get("b64"):
+                raw = base64.b64decode(fetched["b64"])
+                if len(raw) >= 1024:
+                    return raw, str(fetched.get("mime") or "")
+        except Exception:
+            pass
+
+        # 2. Fallback Playwright APIRequestContext (contourne CORS sur CDN externes avec les cookies du navigateur)
+        if url.startswith(("http://", "https://")):
+            try:
+                api_resp = page.request.get(url, timeout=20000)
+                if api_resp.ok:
+                    raw = api_resp.body()
+                    if raw and len(raw) >= 1024:
+                        mime = api_resp.headers.get("content-type", "")
+                        return raw, mime
+            except Exception as exc:
+                logger.debug("[AUDIO->TEXT] Téléchargement Playwright échoué (%s) : %s", url[:80], exc)
+
+        return None
+
+    def transcribe_page_audio(
+        self,
+        page: Page,
+        selectors: dict[str, Any],
+        sniffer: AudioNetworkSniffer | None = None,
+    ) -> str:
+        """Extrait et transcrit les pistes <audio> visibles/présentes sur la page quand il n'y a pas de transcript."""
+        if not self.is_available:
+            return ""
+
+        audio_sel = selectors.get("audio_tag") or "audio"
+        try:
+            info = page.evaluate(_EXTRACT_AUDIO_URLS_JS, audio_sel) or {}
+        except Exception:
+            info = {}
+
+        audio_count = int(info.get("count") or 0)
+        urls: list[str] = list(info.get("urls") or [])
+
+        # Si un lecteur <audio> existe mais charge son fichier uniquement au clic sur Play (lazy-load)
+        if audio_count > 0 and not urls and (sniffer is None or not sniffer.latest_all()):
+            play_sel = selectors.get("audio_play_button") or (
+                "button[aria-label*='play' i], button[aria-label*='lire' i], "
+                "button[aria-label*='écouter' i], [data-testid*='play']"
+            )
+            try:
+                # Garantit la sourdine avant de déclencher le chargement réseau
+                page.evaluate(
+                    "(sel) => document.querySelectorAll(sel).forEach(a => { a.muted = true; a.volume = 0; })",
+                    audio_sel,
+                )
+                loc = page.locator(play_sel).first
+                if loc.count() > 0 and loc.is_visible():
+                    logger.info("[AUDIO->TEXT] Audio lazy-loaded : clic bref sur Play (en sourdine) pour capter le flux...")
+                    loc.click(timeout=2000)
+                    page.wait_for_timeout(1500)
+                    page.evaluate(
+                        "(sel) => document.querySelectorAll(sel).forEach(a => { try { a.pause(); } catch(e){} })",
+                        audio_sel,
+                    )
+                    info = page.evaluate(_EXTRACT_AUDIO_URLS_JS, audio_sel) or {}
+                    urls = list(info.get("urls") or [])
+            except Exception:
+                pass
+
+        audio_blobs: list[tuple[str, bytes, str]] = []
+        for u in urls[:6]:
+            dl = self._download_audio_url(page, u, sniffer=sniffer)
+            if dl is not None:
+                audio_blobs.append((u, dl[0], dl[1]))
+
+        # Si aucune URL DOM n'a abouti mais que le sniffer réseau a capté l'audio de la page
+        if not audio_blobs and audio_count > 0 and sniffer is not None:
+            for u, b, m in sniffer.latest_all()[-3:]:
+                audio_blobs.append((u, b, m))
+
+        if not audio_blobs:
+            if audio_count > 0:
+                logger.warning(
+                    "[AUDIO->TEXT] %d balise(s) <audio> détectée(s), mais aucun flux audio exploitable n'a pu être récupéré.",
+                    audio_count,
+                )
+            return ""
+
+        transcripts: list[str] = []
+        for idx, (src_url, data, mime) in enumerate(audio_blobs, start=1):
+            logger.info(
+                "[AUDIO->TEXT] Piste #%d/%d capturée (%d octets) -> transcription Whisper locale...",
+                idx,
+                len(audio_blobs),
+                len(data),
+            )
+            txt = self.transcribe_bytes(data, mime=mime, source_url=src_url)
+            if txt:
+                if len(audio_blobs) > 1:
+                    transcripts.append(f"Number {idx}.\n{txt}")
+                else:
+                    transcripts.append(txt)
+
+        return "\n\n".join(transcripts).strip()
