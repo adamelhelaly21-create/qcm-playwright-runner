@@ -380,6 +380,10 @@ class SessionState:
     prior_total_forms: int = 0
     lesson_context: str = ""
     planning_url: str = ""
+    last_hub_url: str = ""
+    current_task_key: str = ""
+    completed_task_keys: set[str] = field(default_factory=set)
+    next_activity_allotted_sec: float | None = None
     questions_answered: int = 0
     fill_blanks_answered: int = 0
     dropdowns_answered: int = 0
@@ -390,6 +394,216 @@ class SessionState:
 
 
 _RE_PLANNING_DETAIL_URL = re.compile(r"/(?:user-plannings?|plannings?)/\d+", re.IGNORECASE)
+_RE_HMS = re.compile(r"(?<!\d)(\d{1,2})\s*:\s*(\d{2})\s*:\s*(\d{2})(?!\d)")
+_RE_MS_PAIR = re.compile(r"(?<!\d)\d{1,2}\s*:\s*\d{2}\s*/\s*(\d{1,2})\s*:\s*(\d{2})(?!\d)")
+_RE_MS = re.compile(r"(?<!\d)(\d{1,3})\s*:\s*(\d{2})(?!\d)")
+_RE_HOURS_MINS = re.compile(
+    r"(?<!\d)(\d{1,2})\s*(?:h|hr|hrs|heure|heures|hour|hours)\s*(?:(\d{1,2})\s*(?:m|mn|min|mins|minute|minutes)?)?(?!\w)",
+    re.IGNORECASE,
+)
+_RE_MINS = re.compile(r"(?<!\d)(\d{1,3})\s*(?:min|mins|mn|minute|minutes)(?!\w)", re.IGNORECASE)
+_RE_SECS = re.compile(r"(?<!\d)(\d{2,4})\s*(?:sec|secs|seconde|secondes|second|seconds|s)(?!\w)", re.IGNORECASE)
+
+
+def parse_duration_seconds(text: str) -> float | None:
+    """Extrait une durée en secondes depuis un texte ('5 min', '1 h 20', '14:55', '00:12 / 05:00')."""
+    if not text:
+        return None
+    s = clean_dom_text(text)
+
+    # Priorité 1 : paire elapsed/total ('00:12 / 05:00' -> 300s)
+    m = _RE_MS_PAIR.search(s)
+    if m:
+        sec = int(m.group(1)) * 60 + int(m.group(2))
+        if 15 <= sec <= 14400:
+            return float(sec)
+
+    # Priorité 2 : HH:MM:SS
+    m = _RE_HMS.search(s)
+    if m:
+        sec = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+        if 15 <= sec <= 14400:
+            return float(sec)
+
+    # Priorité 3 : MM:SS
+    m = _RE_MS.search(s)
+    if m:
+        sec = int(m.group(1)) * 60 + int(m.group(2))
+        if 15 <= sec <= 14400:
+            return float(sec)
+
+    # Priorité 4 : '1h30', '2 heures'
+    m = _RE_HOURS_MINS.search(s)
+    if m:
+        sec = int(m.group(1)) * 3600 + (int(m.group(2)) * 60 if m.group(2) else 0)
+        if 15 <= sec <= 14400:
+            return float(sec)
+
+    # Priorité 5 : '10 min', '5 minutes'
+    m = _RE_MINS.search(s)
+    if m:
+        sec = int(m.group(1)) * 60
+        if 15 <= sec <= 14400:
+            return float(sec)
+
+    # Priorité 6 : '90 sec', '45s'
+    m = _RE_SECS.search(s)
+    if m:
+        sec = int(m.group(1))
+        if 15 <= sec <= 14400:
+            return float(sec)
+
+    return None
+
+
+_DETECT_ALLOTTED_TIME_JS = """
+() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 8 && r.height > 8;
+  };
+  const isInsideMediaPlayer = (el) => {
+    let cur = el;
+    for (let depth = 0; depth < 6 && cur && cur !== document.body; depth++) {
+      const tag = (cur.tagName || '').toLowerCase();
+      if (tag === 'audio' || tag === 'video') return true;
+      const cls = (cur.className && typeof cur.className === 'string') ? cur.className : '';
+      const tid = (cur.getAttribute && cur.getAttribute('data-testid')) || '';
+      const id = cur.id || '';
+      if (/audio|player|waveform|media-control|track/i.test(`${cls} ${tid} ${id}`)) return true;
+      if (depth <= 2 && cur.querySelector && (cur.querySelector('audio, video, input[type="range"]'))) {
+        // Ne pas confondre un grand conteneur #rowMid qui contient à la fois un audio et le chrono d'examen
+        const r = cur.getBoundingClientRect();
+        if (r.height < 160) return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+  const norm = (el) => (el ? (el.innerText || el.textContent || '') : '').replace(/\\s+/g, ' ').trim();
+  const timePattern = /(?:\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b|\\b\\d{1,3}\\s*(?:min|mins|mn|minute|minutes|h|heure|heures|hour|hours)\\b)/i;
+
+  const candidates = [];
+  const seen = new Set();
+
+  // 1. Éléments sémantiquement dédiés au chrono / temps imparti
+  const timerSelectors = [
+    "[role='timer']",
+    "time",
+    "[data-testid*='timer' i]",
+    "[data-testid*='chrono' i]",
+    "[data-testid*='countdown' i]",
+    "[data-testid*='duration' i]",
+    "[data-testid*='time' i]",
+    "[class*='timer' i]",
+    "[class*='chrono' i]",
+    "[class*='countdown' i]",
+    "[id*='timer' i]",
+    "[id*='chrono' i]",
+    "[id*='countdown' i]",
+  ].join(',');
+
+  for (const el of Array.from(document.querySelectorAll(timerSelectors))) {
+    if (seen.has(el) || !isVisible(el) || isInsideMediaPlayer(el)) continue;
+    const t = norm(el);
+    if (!t || t.length > 80 || !timePattern.test(t)) continue;
+    seen.add(el);
+    const hasClock = /\\b\\d{1,2}:\\d{2}/.test(t);
+    candidates.push({ text: t, isLive: hasClock, priority: hasClock ? 100 : 70 });
+  }
+
+  // 2. En-tête / barre supérieure d'exercice (ex. chrono '09:54' ou '10 min' sans classe timer explicite)
+  const headerRoots = Array.from(document.querySelectorAll("header, [class*='sticky'], [id='question-header'], main > div:first-child"));
+  for (const hr of headerRoots) {
+    if (!isVisible(hr) || isInsideMediaPlayer(hr)) continue;
+    for (const el of Array.from(hr.querySelectorAll("span, div, p, strong, small"))) {
+      if (seen.has(el) || el.children.length > 2 || !isVisible(el) || isInsideMediaPlayer(el)) continue;
+      const t = norm(el);
+      if (!t || t.length > 50 || !timePattern.test(t)) continue;
+      // Ignore les dates/heures du jour ('Dernière activité le ...' ou '24/12/2026')
+      if (/\\d{2}\\/\\d{2}\\/\\d{4}/.test(t)) continue;
+      seen.add(el);
+      const hasClock = /\\b\\d{1,2}:\\d{2}/.test(t);
+      const hasTimeHint = /temps|restant|imparti|dur[ée]e|remaining|time|left|chrono|timer/i.test(t);
+      candidates.push({ text: t, isLive: hasClock, priority: (hasClock ? 85 : 50) + (hasTimeHint ? 20 : 0) });
+    }
+  }
+
+  // 3. Mentions explicites dans <main> ('Temps imparti : 10 min', 'Durée estimée : 5 min', 'Time limit: 15 min')
+  const mainRoot = document.querySelector('main') || document.body;
+  if (mainRoot) {
+    for (const el of Array.from(mainRoot.querySelectorAll("span, p, div, li, strong"))) {
+      if (seen.has(el) || el.children.length > 2 || !isVisible(el) || isInsideMediaPlayer(el)) continue;
+      const t = norm(el);
+      if (!t || t.length > 100) continue;
+      if (/(?:temps\\s+(?:imparti|restant|conseill[ée]|estim[ée])|dur[ée]e\\s*(?:estim[ée]e|conseill[ée]e|totale)?|time\\s*(?:limit|left|remaining|allowed)|estimated\\s+time)/i.test(t) && timePattern.test(t)) {
+        seen.add(el);
+        candidates.push({ text: t, isLive: /\\b\\d{1,2}:\\d{2}/.test(t), priority: 90 });
+      }
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.priority - a.priority);
+  return candidates[0];
+}
+"""
+
+
+def detect_page_allotted_time(page: Page) -> tuple[float | None, bool, str]:
+    """Détecte le temps imparti ou recommandé sur la page active (hors lecteur audio).
+
+    Retourne (allotted_sec, is_live_countdown, raw_label).
+    """
+    try:
+        info = page.evaluate(_DETECT_ALLOTTED_TIME_JS)
+    except Exception:
+        return None, False, ""
+    if not isinstance(info, dict):
+        return None, False, ""
+    raw = str(info.get("text") or "").strip()
+    sec = parse_duration_seconds(raw)
+    if sec is None:
+        return None, False, ""
+    return sec, bool(info.get("isLive")), raw
+
+
+def compute_adaptive_target_sec(
+    allotted_sec: float | None,
+    is_live_countdown: bool,
+    pacing_cfg: dict[str, Any],
+    fallback_min: float,
+    fallback_max: float,
+) -> tuple[float, bool, float | None]:
+    """Calcule une durée cible réaliste en fonction du temps imparti (ou retombe sur le profil configuré).
+
+    Retourne (target_sec, used_adaptive, safe_max_cap_sec).
+    """
+    adaptive = pacing_cfg.get("adaptive") or {}
+    if not bool(adaptive.get("enabled", True)) or allotted_sec is None or allotted_sec <= 0:
+        return random.uniform(fallback_min, fallback_max), False, None
+
+    min_ratio = max(0.1, min(0.9, float(adaptive.get("min_ratio", 0.45))))
+    max_ratio = max(min_ratio, min(0.95, float(adaptive.get("max_ratio", 0.75))))
+    min_sec = max(10.0, float(adaptive.get("min_sec", 45)))
+    max_sec = max(min_sec, float(adaptive.get("max_sec", 900)))
+    safety_margin = max(5.0, float(adaptive.get("safety_margin_sec", 20)))
+
+    # Si un chrono tourne en direct, ne JAMAIS dépasser (allotted_sec - safety_margin) pour éviter tout timeout
+    safe_cap = max(10.0, allotted_sec - safety_margin) if is_live_countdown else max_sec
+    effective_max = min(max_sec, safe_cap)
+
+    lo = min(effective_max, max(min_sec, allotted_sec * min_ratio))
+    hi = min(effective_max, max(lo, allotted_sec * max_ratio))
+    if is_live_countdown and allotted_sec <= min_sec + safety_margin:
+        lo = min(effective_max, max(10.0, allotted_sec * 0.45))
+        hi = min(effective_max, max(lo, allotted_sec * 0.75))
+
+    target = random.uniform(lo, hi)
+    return target, True, (safe_cap if is_live_countdown else None)
 
 
 def _remember_planning_url(page: Page, state: SessionState) -> None:
@@ -397,7 +611,21 @@ def _remember_planning_url(page: Page, state: SessionState) -> None:
     url = (page.url or "").split("#")[0].strip()
     if url and _RE_PLANNING_DETAIL_URL.search(url) and state.planning_url != url:
         state.planning_url = url
+        state.last_hub_url = url
         logger.info("URL de la liste/planning mémorisée : %s", url)
+
+
+def _remember_hub_url(page: Page, state: SessionState) -> None:
+    """Mémorise n'importe quelle page liste/catalogue/hub d'où l'on lance une activité (tout environnement)."""
+    url = (page.url or "").split("#")[0].strip()
+    if not url or url.startswith(("about:", "chrome", "devtools:")):
+        return
+    if _RE_RESULT_URL.search(url):
+        return
+    if state.last_hub_url != url:
+        state.last_hub_url = url
+        logger.debug("URL hub/liste mémorisée : %s", url)
+    _remember_planning_url(page, state)
 
 
 def print_progress_stats(progress_path: Path) -> None:
@@ -483,6 +711,8 @@ def save_progress(
     progress_data["last_updated_at"] = session_record["updated_at"]
     if state.planning_url:
         progress_data["last_planning_url"] = state.planning_url
+    if state.last_hub_url:
+        progress_data["last_hub_url"] = state.last_hub_url
 
     progress_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = progress_path.with_suffix(".json.tmp")
@@ -2517,7 +2747,9 @@ def handle_study_sheet_activity(
 
 
 _FIND_PLANNING_TARGET_JS = """
-() => {
+(opts) => {
+  const completedKeys = new Set(Array.isArray(opts && opts.completedKeys) ? opts.completedKeys : []);
+  const allowGenericCards = Boolean(opts && opts.allowGenericCards);
   document.querySelectorAll("[data-qcm-plan-target]").forEach(e => e.removeAttribute("data-qcm-plan-target"));
 
   const mainRoot = document.querySelector('main') || document.body;
@@ -2542,6 +2774,12 @@ _FIND_PLANNING_TARGET_JS = """
     return false;
   };
   const norm = (el) => (el ? (el.innerText || el.textContent || '') : '').replace(/\\s+/g, ' ').trim();
+  const makeTaskKey = (el, txt) => {
+    const href = (el.getAttribute && el.getAttribute('href')) || '';
+    if (href && !href.startsWith('#')) return `href:${href.split('#')[0].toLowerCase()}`;
+    return `txt:${(txt || '').toLowerCase().slice(0, 80)}`;
+  };
+  const isAlreadyDoneInSession = (el, txt) => completedKeys.has(makeTaskKey(el, txt));
   const forbiddenRe = /changer de parcours|mes parcours|cr[ée]er un parcours|ajouter un nouvel|retour|quitter|accueil|pr[ée]c[ée]dent|correction|voir le r[ée]sultat|r[ée]essayer|recommencer|refaire|passer\\b/i;
   const activityStartRe = /^(?:commencer|d[ée]marrer|continuer|s['’]entra[îi]ner|lancer|start|continue|ouvrir|acc[ée]der)$/i;
   const completedTextRe = /(?:(?:^|\\D)100\\s*%|termin[ée]e?|compl[ée]t[ée]e?|completed|valid[ée]e?|refaire|recommencer|revoir|voir la correction|correction|score\\s*:)/i;
@@ -2773,17 +3011,38 @@ _FIND_PLANNING_TARGET_JS = """
     };
   }
 
-  // 3. Page hors liste de modules (ex. /user-plannings liste des parcours -> bouton 'Continuer' ou lien direct activité)
-  for (const a of Array.from(mainRoot.querySelectorAll("a[href*='/activity/'], a[href*='/content/'], a[href*='/lesson/'], a[href*='/practice/'], a[href*='/training/']"))) {
+  // 3. Page hors liste de modules (tout environnement : catalogue, entraînement, examens, autre plateforme QCM)
+  const taskLinkSel = [
+    "a[href*='/activity/']",
+    "a[href*='/content/']",
+    "a[href*='/lesson/']",
+    "a[href*='/practice/']",
+    "a[href*='/training/']",
+    "a[href*='/quiz/']",
+    "a[href*='/exam/']",
+    "a[href*='/exercise/']",
+    "a[href*='/test/']",
+    "a[href*='/sheet/']",
+    "a[href*='/chapter/']",
+    "a[href*='/unit/']",
+  ].join(', ');
+  for (const a of Array.from(mainRoot.querySelectorAll(taskLinkSel))) {
     if (!isVisible(a) || isSidebarOrHeader(a)) continue;
     const href = (a.getAttribute('href') || '').toLowerCase();
     if (/\\/result(?:$|[/?#])/.test(href)) continue;
     const txt = norm(a);
     if (!txt || forbiddenRe.test(txt)) continue;
-    const card = a.parentElement ? (a.parentElement.closest('li, article, section') || a.parentElement) : a;
-    if (isCardCompleted(card)) continue;
+    const rawCard = a.parentElement ? (a.parentElement.closest('li, article, section') || a.parentElement) : a;
+    const card = (rawCard && rawCard.querySelectorAll('a[href]').length <= 1) ? rawCard : a;
+    if (isCardCompleted(card) || isAlreadyDoneInSession(a, txt)) continue;
     a.setAttribute('data-qcm-plan-target', '1');
-    return { kind: 'activity_link', text: txt.slice(0, 90), selector: "[data-qcm-plan-target='1']" };
+    return {
+      kind: 'activity_link',
+      text: txt.slice(0, 90),
+      card_text: norm(card).slice(0, 220),
+      task_key: makeTaskKey(a, txt),
+      selector: "[data-qcm-plan-target='1']",
+    };
   }
 
   for (const btn of Array.from(mainRoot.querySelectorAll("button, a, [role='button']"))) {
@@ -2791,8 +3050,47 @@ _FIND_PLANNING_TARGET_JS = """
     const txt = norm(btn);
     if (!txt || forbiddenRe.test(txt)) continue;
     if (activityStartRe.test(txt)) {
+      const rawCard = btn.parentElement ? (btn.parentElement.closest('li, article, section') || btn.parentElement) : btn;
+      const card = (rawCard && rawCard.querySelectorAll("button, a[href]").length <= 2) ? rawCard : btn;
+      const cardTxt = norm(card);
+      if (isAlreadyDoneInSession(btn, cardTxt || txt)) continue;
       btn.setAttribute('data-qcm-plan-target', '1');
-      return { kind: 'start_button', text: txt.slice(0, 90), selector: "[data-qcm-plan-target='1']" };
+      return {
+        kind: 'start_button',
+        text: txt.slice(0, 90),
+        card_text: cardTxt.slice(0, 220),
+        task_key: makeTaskKey(btn, cardTxt || txt),
+        selector: "[data-qcm-plan-target='1']",
+      };
+    }
+  }
+
+  // 4. Cartes/lignes cliquables génériques dans <main> (tout site/section sans lien explicite ni bouton 'Commencer')
+  if (allowGenericCards) {
+    const genericUiRe = /filtre|filter|trier|sort|recherch|search|param[èe]tre|setting|profil|profile|compte|account|aide|help|faq|langue|language|notification|statistique|stat|d[ée]connexion|logout|abonnement|tarif|pricing|tous|all$/i;
+    const genericNodes = Array.from(
+      mainRoot.querySelectorAll("a[href], [data-testid*='activity'], [data-testid*='exercise'], [data-testid*='training'], [data-testid*='card'], [class*='cursor-pointer']")
+    );
+    for (const el of genericNodes) {
+      if (!isVisible(el) || isSidebarOrHeader(el) || el.disabled) continue;
+      if (el.closest('nav, [role="tablist"], form')) continue;
+      const href = (el.getAttribute('href') || '').toLowerCase();
+      if (href && (href.startsWith('#') || /\\/result(?:$|[/?#])|\\/settings|\\/profile|\\/account|\\/logout/.test(href))) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 120 || r.height < 36 || r.height > 420) continue;
+      const txt = norm(el);
+      if (!txt || txt.length < 4 || txt.length > 260) continue;
+      if (forbiddenRe.test(txt) || genericUiRe.test(txt)) continue;
+      if (el.tagName === 'DIV' && el.querySelectorAll('a[href], button, li').length >= 3) continue;
+      if (isCardCompleted(el) || isAlreadyDoneInSession(el, txt)) continue;
+      el.setAttribute('data-qcm-plan-target', '1');
+      return {
+        kind: 'generic_task',
+        text: txt.slice(0, 90),
+        card_text: txt.slice(0, 220),
+        task_key: makeTaskKey(el, txt),
+        selector: "[data-qcm-plan-target='1']",
+      };
     }
   }
 
@@ -2805,21 +3103,25 @@ def _find_uncompleted_planning_target(
     page: Page,
     llm: LocalLLMClient | None = None,
     auto_mode: bool = False,
-) -> tuple[Locator | None, str, str, bool]:
-    """Sur une page de planning/parcours, trouve dans l'ordre strict (M1, M2, M3, M4...) le prochain module ou activité.
+    state: SessionState | None = None,
+    allow_generic_cards: bool = False,
+) -> tuple[Locator | None, str, str, bool, dict[str, Any]]:
+    """Sur TOUT environnement (planning, entraînement, catalogue, LMS), trouve la prochaine tâche dans l'ordre strict.
 
-    Retourne (locator, selector, planning_summary_sig, handled_planning_page).
+    Retourne (locator, selector, planning_summary_sig, handled_planning_page, meta).
     Si handled_planning_page=True et locator=None, l'appelant NE DOIT PAS sauter vers un autre module via LLM global.
     """
-    if not _NON_LESSON_URL_RE.search(page.url or ""):
-        return None, "", "", False
+    completed_list = sorted(state.completed_task_keys) if state is not None else []
     try:
-        info = page.evaluate(_FIND_PLANNING_TARGET_JS)
+        info = page.evaluate(
+            _FIND_PLANNING_TARGET_JS,
+            {"completedKeys": completed_list, "allowGenericCards": allow_generic_cards},
+        )
     except Exception as exc:
         logger.debug("Evaluation _FIND_PLANNING_TARGET_JS échouée : %s", exc)
-        return None, "", "", False
+        return None, "", "", False, {}
     if not isinstance(info, dict):
-        return None, "", "", False
+        return None, "", "", False, {}
 
     summary = str(info.get("summary") or "")
     kind = str(info.get("kind") or "none")
@@ -2827,8 +3129,8 @@ def _find_uncompleted_planning_target(
         logger.info("Planning modules (ordre strict) : %s", summary)
 
     if kind == "all_done":
-        logger.info("Planning : tous les modules détectés sont terminés !")
-        return None, "", summary, True
+        logger.info("Planning : tous les modules de ce parcours sont terminés !")
+        return None, "", summary, True, info
 
     sel = info.get("selector")
     if sel:
@@ -2838,12 +3140,12 @@ def _find_uncompleted_planning_target(
             if kind == "module_activity":
                 extra = f" [M{info.get('module_num')}, {info.get('pick_reason')}, cartes={info.get('found_cards')}, terminées={info.get('completed_cards')}]"
             logger.info(
-                "Planning : prochaine cible dans l'ordre (%s%s) -> %r",
+                "Tâche suivante dans l'ordre (%s%s) -> %r",
                 kind,
                 extra,
                 info.get("text", ""),
             )
-            return loc, sel, summary, True
+            return loc, sel, summary, True, info
 
     if kind == "module_open_no_items":
         logger.warning(
@@ -2863,10 +3165,44 @@ def _find_uncompleted_planning_target(
             if llm_sel:
                 for loc in _all_visible_locators(page, llm_sel):
                     if _is_clickable_nav_button(loc):
-                        return loc, llm_sel, summary, True
-        return None, "", summary, True
+                        return loc, llm_sel, summary, True, info
+        return None, "", summary, True, info
 
-    return None, "", summary, False
+    return None, "", summary, False, info
+
+
+def _record_pending_task_meta(
+    page: Page,
+    state: SessionState | None,
+    btn_text: str,
+    meta: dict[str, Any] | None = None,
+) -> None:
+    """Mémorise le hub d'origine, la clé de tâche et la durée affichée sur la carte/intro avant d'entrer."""
+    if state is None:
+        return
+    m = meta or {}
+    kind = str(m.get("kind") or "")
+    # Ne pas écraser l'activité en cours lors d'un simple dépliage d'accordéon
+    if kind == "module_expand":
+        _remember_hub_url(page, state)
+        return
+    _remember_hub_url(page, state)
+    t_key = str(m.get("task_key") or "").strip()
+    if not t_key and btn_text:
+        t_key = f"txt:{btn_text.strip().lower()[:80]}"
+    if t_key:
+        state.current_task_key = t_key
+    dur = parse_duration_seconds(btn_text)
+    if dur is None:
+        card_txt = str(m.get("card_text") or "")
+        dur = parse_duration_seconds(card_txt)
+    if dur is None:
+        # Vérifie aussi si la page d'intro affiche 'Durée estimée : X min'
+        page_dur, _, _ = detect_page_allotted_time(page)
+        dur = page_dur
+    if dur is not None:
+        state.next_activity_allotted_sec = dur
+        logger.info("Durée impartie repérée avant entrée dans la tâche : %.0fs (%.1f min).", dur, dur / 60.0)
 
 
 def _find_next_progression_button(
@@ -2874,18 +3210,25 @@ def _find_next_progression_button(
     selectors: dict[str, Any],
     llm: LocalLLMClient | None = None,
     auto_mode: bool = False,
-) -> tuple[Locator | None, str, str]:
-    """Trouve le meilleur bouton/lien pour avancer vers le QCM suivant (planning strict, config, heuristiques, puis LLM)."""
-    # Sur une page de planning/modules, priorise la détection déterministe du prochain module/activité non terminé
-    plan_loc, plan_sel, plan_sig, handled_planning = _find_uncompleted_planning_target(
-        page, llm=llm, auto_mode=auto_mode
-    )
-    if plan_loc is not None:
-        return plan_loc, plan_sel, plan_sig
-    if handled_planning:
-        # Ne jamais laisser un fallback global ou le LLM sauter vers un module ultérieur (ex. M5 / M17)
-        return None, "", plan_sig
+    state: SessionState | None = None,
+) -> tuple[Locator | None, str, str, dict[str, Any]]:
+    """Trouve le meilleur bouton/carte pour avancer vers la tâche suivante quel que soit l'environnement."""
+    on_result = is_result_screen_visible(page, selectors)
 
+    # 1. Sur tout environnement hors écran de résultat : priorise planning/modules + liens/boutons d'activités
+    if not on_result:
+        plan_loc, plan_sel, plan_sig, handled_planning, meta = _find_uncompleted_planning_target(
+            page, llm=llm, auto_mode=auto_mode, state=state, allow_generic_cards=False
+        )
+        if plan_loc is not None:
+            return plan_loc, plan_sel, plan_sig, meta
+        if handled_planning:
+            # Si tous les modules de ce parcours sont terminés, retourne au catalogue/hub pour continuer ailleurs
+            if meta.get("kind") == "all_done":
+                return None, "", plan_sig, meta
+            return None, "", plan_sig, meta
+
+    # 2. Boutons explicites de suite ('Activité suivante', 'Exercice suivant', 'Suivant', 'Continuer', 'Démarrer', ...)
     candidates: list[str] = []
     cfg_sel = selectors.get("next_form_button")
     if isinstance(cfg_sel, str) and cfg_sel.strip():
@@ -2895,16 +3238,25 @@ def _find_next_progression_button(
     for sel in candidates:
         for loc in _all_visible_locators(page, sel):
             if _is_clickable_nav_button(loc):
-                return loc, sel, ""
+                return loc, sel, "", {"kind": "next_button"}
 
+    # 3. Hors écran de résultat : scan universel des cartes de tâches cliquables dans <main> (catalogues, examens, autre LMS)
+    if not on_result:
+        gen_loc, gen_sel, gen_sig, _, gen_meta = _find_uncompleted_planning_target(
+            page, llm=llm, auto_mode=auto_mode, state=state, allow_generic_cards=True
+        )
+        if gen_loc is not None:
+            return gen_loc, gen_sel, gen_sig, gen_meta
+
+    # 4. Repli LLM [AUTO-NAV] universel dans <main>
     if auto_mode and llm is not None:
         llm_sel = detect_next_action_button_with_llm(page, llm)
         if llm_sel:
             for loc in _all_visible_locators(page, llm_sel):
                 if _is_clickable_nav_button(loc):
-                    return loc, llm_sel, ""
+                    return loc, llm_sel, "", {"kind": "llm_nav"}
 
-    return None, "", ""
+    return None, "", "", {}
 
 
 def _wait_remaining_form_time(
@@ -2915,9 +3267,22 @@ def _wait_remaining_form_time(
     state: SessionState,
     max_session_sec: float,
     label: str,
+    live_deadline_mono: float | None = None,
+    safety_margin_sec: float = 20.0,
 ) -> bool:
-    """Attend le temps imparti restant avant de valider ou de passer au QCM suivant. Retourne False si arrêté."""
-    remaining = target_form_sec - (time.monotonic() - form_start)
+    """Attend le temps imparti restant (borné par le chrono temps réel s'il existe). Retourne False si arrêté."""
+    now = time.monotonic()
+    remaining = target_form_sec - (now - form_start)
+    if live_deadline_mono is not None:
+        max_safe_wait = max(0.0, (live_deadline_mono - safety_margin_sec) - now)
+        if remaining > max_safe_wait:
+            logger.info(
+                "Chrono en direct détecté : attente bornée à %.1fs (au lieu de %.1fs) pour soumettre %.0fs avant la fin.",
+                max_safe_wait,
+                remaining,
+                safety_margin_sec,
+            )
+            remaining = max_safe_wait
     if remaining > 0.5:
         logger.info(
             "Attente du temps imparti (%s) : %.1fs restantes pour atteindre la durée cible (%.1fs, avec keepalive)...",
@@ -2952,8 +3317,8 @@ _FIND_RETURN_TO_LIST_JS = """
     return { kind: 'planning_link', text: txt.slice(0, 80) || a.getAttribute('href'), selector: "[data-qcm-return-btn='1']" };
   }
 
-  // Priorité 2 : bouton explicite de retour à la liste / au parcours / fin d'écran de résultat
-  const returnRe = /(?:retour\\s+au\\s+parcours|retour\\s+[àa]\\s+la\\s+liste|retour\\s+au\\s+planning|revenir\\s+au\\s+parcours|retour\\s+aux\\s+activit[ée]s|voir\\s+le\\s+parcours|mon\\s+parcours|retour\\s+au\\s+module|back\\s+to\\s+(?:path|list|planning|modules|course)|^retour$|^terminer$|^fermer$|^quitter$|^close$|^done$)/i;
+  // Priorité 2 : bouton explicite de retour à la liste / au parcours / catalogue / fin d'écran de résultat
+  const returnRe = /(?:retour\\s+au\\s+parcours|retour\\s+[àa]\\s+la\\s+liste|retour\\s+au\\s+planning|revenir\\s+au\\s+parcours|retour\\s+aux\\s+(?:activit[ée]s|exercices|entra[îi]nements|modules|cours)|voir\\s+le\\s+parcours|mon\\s+parcours|retour\\s+au\\s+(?:module|cours)|back\\s+to\\s+(?:path|list|planning|modules|course|exercises|dashboard|home)|all\\s+exercises|^retour$|^terminer$|^fermer$|^quitter$|^close$|^done$)/i;
   const mainRoot = document.querySelector('main') || document.body;
   let best = null;
   let bestScore = -1;
@@ -2963,7 +3328,7 @@ _FIND_RETURN_TO_LIST_JS = """
     if (!txt || txt.length > 70 || rejectRe.test(txt)) continue;
     if (!returnRe.test(txt)) continue;
     let score = 10;
-    if (/parcours|liste|planning|activit[ée]s|module|path|list/i.test(txt)) score += 25;
+    if (/parcours|liste|planning|activit[ée]s|exercices|entra[îi]nements|module|cours|path|list|course/i.test(txt)) score += 25;
     if (/^retour$/i.test(txt)) score += 10;
     if (score > bestScore) {
       bestScore = score;
@@ -2975,13 +3340,13 @@ _FIND_RETURN_TO_LIST_JS = """
     return { kind: 'return_button', text: norm(best).slice(0, 80), selector: "[data-qcm-return-btn='1']" };
   }
 
-  // Priorité 3 : lien 'Parcours' dans la sidebar pour revenir à la liste des parcours
+  // Priorité 3 : lien de section dans la barre latérale / navigation ('Parcours', 'Entraînement', 'Examens', 'Exercices', 'Cours')
   for (const a of Array.from(document.querySelectorAll("[data-testid='sidebar'] a, aside a, nav a"))) {
     if (!isVisible(a)) continue;
     const txt = norm(a);
-    if (/^parcours$|^my\\s+path$|^planning$/i.test(txt)) {
+    if (/^(?:parcours|entra[îi]nements?|exercices?|examens?|cours|modules?|my\\s+path|planning|training|practice|courses?)$/i.test(txt)) {
       a.setAttribute('data-qcm-return-btn', '1');
-      return { kind: 'sidebar_parcours', text: txt, selector: "[data-qcm-return-btn='1']" };
+      return { kind: 'sidebar_section', text: txt, selector: "[data-qcm-return-btn='1']" };
     }
   }
 
@@ -2991,7 +3356,7 @@ _FIND_RETURN_TO_LIST_JS = """
 
 
 def _find_return_to_list_button(page: Page) -> tuple[Locator | None, str, str]:
-    """Après une activité terminée, trouve le bouton/lien pour retourner à la liste/planning des activités."""
+    """Après une activité terminée, trouve le bouton/lien pour retourner à la liste/hub d'activités."""
     try:
         info = page.evaluate(_FIND_RETURN_TO_LIST_JS)
     except Exception:
@@ -3009,13 +3374,15 @@ def _return_to_planning_list(
     state: SessionState,
     keepalive_sec: float,
     max_session_sec: float,
+    *,
+    force_leave_current: bool = False,
 ) -> bool:
-    """Retourne à la liste des activités (bouton 'Retour au parcours', URL mémorisée ou sidebar 'Parcours')."""
+    """Retourne à la liste/hub des activités quel que soit l'environnement (bouton retour, URL hub, planning ou go_back)."""
     cur_url = (page.url or "").split("#")[0]
-    if _RE_PLANNING_DETAIL_URL.search(cur_url):
+    if not force_leave_current and _RE_PLANNING_DETAIL_URL.search(cur_url):
         return True
 
-    # 1. Clique sur un bouton/lien 'Retour au parcours' / 'Retour à la liste' / 'Fermer' / 'Parcours'
+    # 1. Clique sur un bouton/lien 'Retour au parcours' / 'Retour à la liste' / 'Fermer' / section sidebar
     ret_btn, ret_sel, ret_txt = _find_return_to_list_button(page)
     if ret_btn is not None:
         logger.info(
@@ -3031,20 +3398,33 @@ def _return_to_planning_list(
                 _remember_planning_url(page, state)
                 return True
         except Exception as exc:
-            logger.debug("Clic retour liste échoué (%s) -> fallback URL planning.", exc)
+            logger.debug("Clic retour liste échoué (%s) -> fallback URL hub.", exc)
 
-    # 2. Fallback direct : navigue vers l'URL de planning mémorisée (ex. /user-plannings/<id>)
-    if state.planning_url and (page.url or "").split("#")[0] != state.planning_url:
+    # 2. Fallback direct : navigue vers la dernière URL hub/catalogue ou planning mémorisée (tout environnement)
+    target_hub = state.last_hub_url or state.planning_url
+    if force_leave_current and target_hub == cur_url and state.planning_url and state.planning_url != cur_url:
+        target_hub = state.planning_url
+    if target_hub and target_hub != cur_url:
         logger.info(
-            "Aucun bouton 'Suivant' ni retour efficace : retour direct vers la liste mémorisée (%s).",
-            state.planning_url,
+            "Retour direct vers la liste/hub mémorisée (%s) pour continuer la tâche suivante.",
+            target_hub,
         )
         try:
-            page.goto(state.planning_url, wait_until="domcontentloaded", timeout=15000)
+            page.goto(target_hub, wait_until="domcontentloaded", timeout=15000)
             paced_sleep(page, random.uniform(2.5, 4.0), keepalive_sec, state, max_session_sec)
             return True
         except Exception as exc:
-            logger.warning("Retour direct vers %s échoué : %s", state.planning_url, exc)
+            logger.warning("Retour direct vers %s échoué : %s", target_hub, exc)
+
+    # 3. Ultime filet universel : retour navigateur (page.go_back) sur tout site inconnu
+    try:
+        logger.info("Repli universel : retour arrière navigateur (go_back) vers la liste précédente...")
+        page.go_back(wait_until="domcontentloaded", timeout=10000)
+        paced_sleep(page, random.uniform(2.0, 3.5), keepalive_sec, state, max_session_sec)
+        if (page.url or "").split("#")[0] != cur_url:
+            return True
+    except Exception as exc:
+        logger.debug("go_back ignoré : %s", exc)
 
     return False
 
@@ -3061,7 +3441,7 @@ def advance_to_next_form(
     lesson_file: Path | None = None,
     pacing_cfg: dict[str, Any] | None = None,
 ) -> bool:
-    """Enchaîne automatiquement après un QCM fini : bouton Suivant OU retour à la liste/planning -> activité suivante."""
+    """Enchaîne automatiquement après une tâche finie quel que soit l'environnement (Suivant -> Liste/Hub -> Tâche suivante)."""
     p_cfg = pacing_cfg or {}
     lesson_min = float(p_cfg.get("lesson_read_min_sec", 15))
     lesson_max = float(p_cfg.get("lesson_read_max_sec", 35))
@@ -3105,12 +3485,17 @@ def advance_to_next_form(
             except Exception:
                 pass
 
-        btn, matched_sel, plan_sig = _find_next_progression_button(
-            page, selectors, llm=llm, auto_mode=auto_mode
+        btn, matched_sel, plan_sig, meta = _find_next_progression_button(
+            page, selectors, llm=llm, auto_mode=auto_mode, state=state
         )
         if btn is None:
-            # S'il n'y a pas de bouton 'Suivant' (cas fréquent sur écran de résultat ou fin d'exercice),
-            # retourne automatiquement à la liste/planning des activités pour lancer la suivante !
+            # Si tous les modules de ce parcours sont terminés, remonte à la liste des parcours/hub
+            if meta.get("kind") == "all_done":
+                if _return_to_planning_list(
+                    page, state, keepalive_sec, max_session_sec, force_leave_current=True
+                ):
+                    continue
+            # Sinon, retourne automatiquement à la liste/hub des activités pour lancer la suivante !
             if on_result_screen or not _NON_LESSON_URL_RE.search(cur_url):
                 if _return_to_planning_list(page, state, keepalive_sec, max_session_sec):
                     continue
@@ -3123,7 +3508,6 @@ def advance_to_next_form(
         btn_text = _safe_inner_text(btn) or matched_sel
         action_key = (cur_url, plan_sig, btn_text[:80])
         if action_key in visited_actions:
-            # Si on est encore sur un écran de résultat et que le bouton 'Suivant' n'a rien changé, retourner à la liste
             if on_result_screen and _return_to_planning_list(page, state, keepalive_sec, max_session_sec):
                 continue
             logger.warning(
@@ -3134,8 +3518,9 @@ def advance_to_next_form(
             return False
         visited_actions.add(action_key)
 
-        # Si on traverse une fiche de vocabulaire, on la capture ET on attend un temps de lecture avant de continuer
+        # Mémorise le hub d'origine, la tâche ciblée et la durée impartie affichée sur la carte/intro
         if not on_result_screen:
+            _record_pending_task_meta(page, state, btn_text, meta)
             lesson_txt = capture_lesson_sheet(page, lesson_file=lesson_file)
             if lesson_txt:
                 state.lesson_context = lesson_txt
@@ -3149,7 +3534,7 @@ def advance_to_next_form(
                     return False
 
         logger.info(
-            "Enchaînement QCM (étape %d/%d) : clic sur %r (%s).",
+            "Enchaînement tâche suivante (étape %d/%d) : clic sur %r (%s).",
             hop,
             max_hops,
             btn_text,
@@ -3232,9 +3617,13 @@ def run_single_form(
     lesson_file: Path | None = None,
     audio_transcriber: LocalAudioTranscriber | None = None,
     audio_sniffer: AudioNetworkSniffer | None = None,
+    adaptive_pacing: bool = True,
 ) -> bool:
-    """Exécute un formulaire QCM complet avec pacing aléatoire et vérifie l'écran de résultat."""
+    """Exécute un formulaire QCM complet avec pacing adaptatif (temps imparti) ou profil configuré."""
     active_profile, pacing_cfg = resolve_pacing_profile(config, profile_name)
+    if not adaptive_pacing:
+        pacing_cfg = dict(pacing_cfg)
+        pacing_cfg["adaptive"] = {"enabled": False}
     session_cfg = config["session"]
 
     min_dur = float(pacing_cfg.get("min_duration_sec", 345))
@@ -3242,7 +3631,10 @@ def run_single_form(
     if max_dur < min_dur:
         min_dur, max_dur = max_dur, min_dur
 
+    adaptive_cfg = pacing_cfg.get("adaptive") or {}
+    safety_margin_sec = float(adaptive_cfg.get("safety_margin_sec", 20))
     target_form_sec = random.uniform(min_dur, max_dur)
+    live_deadline_mono: float | None = None
     estimated_steps = max(1, int(pacing_cfg.get("estimated_steps_per_form", 10)))
     keepalive_sec = float(pacing_cfg.get("keepalive_interval_sec", 20))
     jitter_min = float(pacing_cfg.get("action_jitter_min_sec", 0.6))
@@ -3260,9 +3652,10 @@ def run_single_form(
     stall_recovery_sec = float(session_cfg.get("stall_recovery_sec", 30))
 
     logger.info(
-        "Début formulaire #%d [profil: %s] — durée cible : %.1fs (entre %.0fs et %.0fs).",
+        "Début formulaire #%d [profil: %s | adaptatif: %s] — durée de repli : %.1fs (entre %.0fs et %.0fs).",
         state.forms_completed + 1,
         active_profile,
+        "oui" if bool(adaptive_cfg.get("enabled", True)) else "non",
         target_form_sec,
         min_dur,
         max_dur,
@@ -3279,7 +3672,15 @@ def run_single_form(
         if is_result_screen_visible(page, selectors):
             if step_index > 0:
                 if not _wait_remaining_form_time(
-                    page, form_start, target_form_sec, keepalive_sec, state, max_session_sec, "avant passage au QCM suivant"
+                    page,
+                    form_start,
+                    target_form_sec,
+                    keepalive_sec,
+                    state,
+                    max_session_sec,
+                    "avant passage au QCM suivant",
+                    live_deadline_mono=live_deadline_mono,
+                    safety_margin_sec=safety_margin_sec,
                 ):
                     return False
                 if not _wait_post_validation_settle(
@@ -3330,6 +3731,10 @@ def run_single_form(
                 lesson_file=lesson_file,
                 dry_run=dry_run,
             ):
+                if state.current_task_key:
+                    state.completed_task_keys.add(state.current_task_key)
+                    state.current_task_key = ""
+                state.next_activity_allotted_sec = None
                 visited_intro_counts.clear()
                 idle_since = None
                 form_start = time.monotonic()
@@ -3358,30 +3763,52 @@ def run_single_form(
                 except Exception as exc:
                     logger.warning("[AUTO-MAP] Re-mapping échoué : %s", exc)
             if not blocks:
-                # 2. Navigation autonome sur le planning/parcours (ordre strict M1 -> M2 -> ... -> activité suivante)
+                # 2. Navigation autonome universelle (planning, entraînement, examens, catalogue, autre LMS)
                 if not dry_run:
                     cur_intro_url = (page.url or "").split("#")[0]
                     if cur_intro_url != last_intro_url:
                         visited_intro_counts.clear()
                         last_intro_url = cur_intro_url
-                    intro_btn, intro_sel, plan_sig = _find_next_progression_button(
-                        page, selectors, llm=llm if auto_mode else None, auto_mode=auto_mode
+                    intro_btn, intro_sel, plan_sig, intro_meta = _find_next_progression_button(
+                        page, selectors, llm=llm if auto_mode else None, auto_mode=auto_mode, state=state
                     )
+                    if intro_btn is None and intro_meta.get("kind") == "all_done":
+                        if _return_to_planning_list(
+                            page, state, keepalive_sec, max_session_sec, force_leave_current=True
+                        ):
+                            idle_since = None
+                            continue
                     if intro_btn is not None:
                         intro_label = (_safe_inner_text(intro_btn) or intro_sel)[:80]
                         action_key = (cur_intro_url, plan_sig, intro_label)
                         tries = visited_intro_counts.get(action_key, 0)
                         if tries >= 2:
+                            # Marque la cible récalcitrante comme déjà tentée pour ne pas bloquer indéfiniment
+                            failed_key = str(intro_meta.get("task_key") or "")
+                            if failed_key and intro_meta.get("kind") not in ("module_expand",):
+                                state.completed_task_keys.add(failed_key)
+                                logger.warning(
+                                    "Tâche %r bloquée après 2 essais -> passage à la suivante dans la liste.",
+                                    intro_label,
+                                )
+                                visited_intro_counts.pop(action_key, None)
+                                continue
                             logger.warning(
                                 "Anti-boucle : l'action %r sur '%s' (%s) a échoué 2 fois sans ouvrir l'activité. "
-                                "Vérification en cours (ou cliquez sur l'activité dans Chrome)...",
+                                "Tentative de retour au hub...",
                                 intro_label,
                                 cur_intro_url,
                                 plan_sig or "hors-planning",
                             )
+                            if _return_to_planning_list(
+                                page, state, keepalive_sec, max_session_sec, force_leave_current=True
+                            ):
+                                visited_intro_counts.clear()
+                                continue
                             paced_sleep(page, 6.0, keepalive_sec, state, max_session_sec)
                             continue
                         visited_intro_counts[action_key] = tries + 1
+                        _record_pending_task_meta(page, state, intro_label, intro_meta)
                         lesson_txt = capture_lesson_sheet(page, lesson_file=lesson_file)
                         if lesson_txt:
                             state.lesson_context = lesson_txt
@@ -3426,10 +3853,14 @@ def run_single_form(
                     idle_since = now_m
                 elif (now_m - idle_since) >= stall_recovery_sec:
                     logger.warning(
-                        "Page inactive depuis %.0fs : tentative de déblocage (fermeture popups parasites).",
+                        "Page inactive depuis %.0fs : fermeture popups parasites et retour autonome vers la liste/hub...",
                         now_m - idle_since,
                     )
                     dismiss_stray_popups(page)
+                    if not dry_run:
+                        _return_to_planning_list(
+                            page, state, keepalive_sec, max_session_sec, force_leave_current=True
+                        )
                     idle_since = now_m
 
                 logger.info("En attente d'une question ou de l'écran de résultat...")
@@ -3439,8 +3870,33 @@ def run_single_form(
                 continue
 
         if step_index == 0:
-            # Démarre le chrono de pacing dès que les vraies questions apparaissent (sans compter le temps de navigation planning)
+            # Démarre le chrono dès l'affichage des vraies questions et adapte le pacing au temps imparti s'il est détecté
             form_start = time.monotonic()
+            page_allotted, is_live_timer, raw_timer_lbl = detect_page_allotted_time(page)
+            chosen_allotted = page_allotted if page_allotted is not None else state.next_activity_allotted_sec
+            state.next_activity_allotted_sec = None
+            new_target, used_adaptive, safe_cap = compute_adaptive_target_sec(
+                allotted_sec=chosen_allotted,
+                is_live_countdown=bool(is_live_timer and page_allotted is not None),
+                pacing_cfg=pacing_cfg,
+                fallback_min=min_dur,
+                fallback_max=max_dur,
+            )
+            if used_adaptive and chosen_allotted is not None:
+                target_form_sec = new_target
+                live_deadline_mono = (form_start + chosen_allotted) if (is_live_timer and page_allotted is not None) else None
+                src_desc = f"page {raw_timer_lbl!r}" if page_allotted is not None else "carte/intro"
+                logger.info(
+                    "Pacing adaptatif activé : temps imparti = %.0fs (%.1f min, source=%s, chrono=%s) -> durée cible = %.1fs%s.",
+                    chosen_allotted,
+                    chosen_allotted / 60.0,
+                    src_desc,
+                    "oui" if live_deadline_mono is not None else "non",
+                    target_form_sec,
+                    f" (cap sécurité={safe_cap:.0f}s)" if safe_cap is not None else "",
+                )
+            else:
+                live_deadline_mono = None
 
         visited_intro_counts.clear()
         idle_since = None
@@ -3783,7 +4239,15 @@ def run_single_form(
             if is_result_screen_visible(page, selectors):
                 if step_index > 0:
                     if not _wait_remaining_form_time(
-                        page, form_start, target_form_sec, keepalive_sec, state, max_session_sec, "avant passage au QCM suivant"
+                        page,
+                        form_start,
+                        target_form_sec,
+                        keepalive_sec,
+                        state,
+                        max_session_sec,
+                        "avant passage au QCM suivant",
+                        live_deadline_mono=live_deadline_mono,
+                        safety_margin_sec=safety_margin_sec,
                     ):
                         return False
                     if not _wait_post_validation_settle(
@@ -3816,9 +4280,17 @@ def run_single_form(
             wait_for_next_page_dom_ready(page, selectors, prev_sig, timeout_sec=8.0)
             paced_sleep(page, random.uniform(0.4, 0.9), keepalive_sec, state, max_session_sec)
         elif submit_btn is not None:
-            # Avant soumission finale, attend le temps imparti restant pour respecter [min_duration_sec, max_duration_sec]
+            # Avant soumission finale, attend le temps imparti restant (borné par le chrono temps réel s'il existe)
             if not _wait_remaining_form_time(
-                page, form_start, target_form_sec, keepalive_sec, state, max_session_sec, "avant soumission"
+                page,
+                form_start,
+                target_form_sec,
+                keepalive_sec,
+                state,
+                max_session_sec,
+                "avant soumission",
+                live_deadline_mono=live_deadline_mono,
+                safety_margin_sec=safety_margin_sec,
             ):
                 return False
 
@@ -3849,7 +4321,15 @@ def run_single_form(
             if is_result_screen_visible(page, selectors):
                 if step_index > 0:
                     if not _wait_remaining_form_time(
-                        page, form_start, target_form_sec, keepalive_sec, state, max_session_sec, "avant passage au QCM suivant"
+                        page,
+                        form_start,
+                        target_form_sec,
+                        keepalive_sec,
+                        state,
+                        max_session_sec,
+                        "avant passage au QCM suivant",
+                        live_deadline_mono=live_deadline_mono,
+                        safety_margin_sec=safety_margin_sec,
                     ):
                         return False
                 if not _wait_post_validation_settle(
@@ -3975,6 +4455,45 @@ def validate_setup(
     llm_test.close()
 
 
+def parse_session_duration_min(raw: str) -> float:
+    """Parse un temps de travail CLI ('45', '90m', '2h', '1.5h', '1h30', '1h30m', '1:30') en minutes."""
+    s = (raw or "").strip().lower().replace(",", ".")
+    if not s:
+        raise ValueError("Durée de session vide.")
+    # Nombre simple -> minutes (ex. '45' ou '90.5')
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        val = float(s)
+        if val <= 0:
+            raise ValueError(f"Durée de session invalide : {raw!r}")
+        return val
+    # Format '1h30' / '2h' / '1.5h' / '1h30m'
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*h(?:eures?|rs?)?\s*(?:(\d+(?:\.\d+)?)\s*(?:m|mn|min|mins|minutes?)?)?", s)
+    if m:
+        hours = float(m.group(1))
+        mins = float(m.group(2)) if m.group(2) else 0.0
+        total = hours * 60.0 + mins
+        if total <= 0:
+            raise ValueError(f"Durée de session invalide : {raw!r}")
+        return total
+    # Format '90m' / '45min' / '45 minutes'
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:m|mn|min|mins|minutes?)", s)
+    if m:
+        val = float(m.group(1))
+        if val <= 0:
+            raise ValueError(f"Durée de session invalide : {raw!r}")
+        return val
+    # Format '1:30' (heures:minutes)
+    m = re.fullmatch(r"(\d{1,2})\s*:\s*(\d{2})", s)
+    if m:
+        total = int(m.group(1)) * 60.0 + int(m.group(2))
+        if total <= 0:
+            raise ValueError(f"Durée de session invalide : {raw!r}")
+        return total
+    raise ValueError(
+        f"Format de durée non reconnu : {raw!r} (exemples valides : '45', '90m', '2h', '1h30', '1.5h')."
+    )
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Runner E2E Playwright (CDP) + LLM local (LM Studio) pour formulaires QCM."
@@ -4047,13 +4566,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--profile",
         type=str,
         default=None,
-        help="Profil de pacing depuis config.json (ex. 'long' : 345-525s, 'short' : 80-165s).",
+        help="Profil de pacing de repli depuis config.json (ex. 'long' : 345-525s, 'short' : 80-165s).",
+    )
+    parser.add_argument(
+        "--no-adaptive-pacing",
+        action="store_true",
+        help="Désactive l'adaptation automatique du pacing au temps imparti affiché sur la page.",
     )
     parser.add_argument(
         "--max-session-min",
         type=float,
         default=None,
-        help="Override de la durée maximale de session en minutes (ex. 90 à 150).",
+        help="Override de la durée maximale de session en minutes (ex. 45, 90, 120).",
+    )
+    parser.add_argument(
+        "--duration",
+        "--temps",
+        dest="duration",
+        type=str,
+        default=None,
+        help="Temps de travail lisible (ex. '45m', '90', '2h', '1h30', '1.5h'). Prioritaire sur --max-session-min.",
     )
     parser.add_argument(
         "--max-forms",
@@ -4121,12 +4653,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         cfg_checked = load_json_file(args.config)
         active_prof, prof_cfg = resolve_pacing_profile(cfg_checked, args.profile)
+        resolved_min = (
+            parse_session_duration_min(args.duration)
+            if args.duration
+            else (
+                args.max_session_min
+                if args.max_session_min is not None
+                else float(cfg_checked.get("session", {}).get("max_session_min", 120))
+            )
+        )
         logger.info(
-            "[OK] Configuration (%s), profil '%s' (%.0fs–%.0fs), sélecteurs (%s), Playwright et LocalLLMClient valides.",
+            "[OK] Configuration (%s), profil '%s' (%.0fs–%.0fs), temps de travail=%.1f min, sélecteurs (%s), Playwright et LocalLLMClient valides.",
             args.config,
             active_prof,
             float(prof_cfg["min_duration_sec"]),
             float(prof_cfg["max_duration_sec"]),
+            resolved_min,
             args.selectors,
         )
         return 0
@@ -4267,11 +4809,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
             session_cfg = config["session"]
-            max_session_min = (
-                args.max_session_min
-                if args.max_session_min is not None
-                else float(session_cfg.get("max_session_min", 120))
-            )
+            if args.duration:
+                max_session_min = parse_session_duration_min(args.duration)
+            elif args.max_session_min is not None:
+                max_session_min = float(args.max_session_min)
+            else:
+                max_session_min = float(session_cfg.get("max_session_min", 120))
             max_session_sec = max(1.0, max_session_min * 60.0)
             progress_path = Path(session_cfg.get("progress_file", "progress.json"))
 
@@ -4302,6 +4845,7 @@ def main(argv: list[str] | None = None) -> int:
                 prior_total_forms=int(progress_data.get("total_forms_completed", 0)),
                 lesson_context=initial_lesson,
                 planning_url=str(progress_data.get("last_planning_url") or ""),
+                last_hub_url=str(progress_data.get("last_hub_url") or progress_data.get("last_planning_url") or ""),
             )
             _remember_planning_url(page, state)
 
@@ -4363,10 +4907,15 @@ def main(argv: list[str] | None = None) -> int:
                         lesson_file=args.lesson_file,
                         audio_transcriber=audio_transcriber,
                         audio_sniffer=audio_sniffer,
+                        adaptive_pacing=not bool(args.no_adaptive_pacing),
                     )
 
                     if completed:
                         state.forms_completed += 1
+                        if state.current_task_key:
+                            state.completed_task_keys.add(state.current_task_key)
+                            state.current_task_key = ""
+                        state.next_activity_allotted_sec = None
                         audio_sniffer.clear()
                         # Réinitialise le contexte de fiche une fois l'exercice validé pour ne pas polluer le suivant
                         reset_lesson_context(state, lesson_file=args.lesson_file)

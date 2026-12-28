@@ -45,7 +45,15 @@
     "post_validation_wait_min_sec": 5,
     "post_validation_wait_max_sec": 8,
     "result_pause_min_sec": 6,
-    "result_pause_max_sec": 10
+    "result_pause_max_sec": 10,
+    "adaptive": {
+      "enabled": true,
+      "min_ratio": 0.45,
+      "max_ratio": 0.75,
+      "min_sec": 45,
+      "max_sec": 900,
+      "safety_margin_sec": 20
+    }
   },
   "session": {
     "max_session_min": 120,

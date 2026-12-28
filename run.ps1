@@ -3,13 +3,19 @@
     [string]$Profile = "short",
     [ValidateSet("auto", "lmstudio", "orchestrator")]
     [string]$Backend = "auto",
+    [Alias("Minutes")]
     [double]$MaxSessionMin = 120,
+    [Alias("Duree", "Time")]
+    [string]$Temps = "",
+    [Alias("Heures")]
+    [double]$Hours = 0,
     [string]$UrlContains = "",
     [string]$Model = "",
     [int]$ContextLength = 8192,
     [double]$MaxModelSizeGB = 7.5,
     [switch]$Vision,
     [switch]$StopEngineOnExit,
+    [switch]$NoAdaptivePacing,
     [switch]$DryRun,
     [switch]$Remap,
     [switch]$CaptureLesson,
@@ -185,11 +191,20 @@ if ($CaptureLesson) {
     exit $LASTEXITCODE
 }
 
-$runnerArgs = @("runner.py", "--auto", "--backend", $effectiveBackend, "--profile", $Profile, "--max-session-min", "$MaxSessionMin")
+$runnerArgs = @("runner.py", "--auto", "--backend", $effectiveBackend, "--profile", $Profile)
+if ($Temps -and $Temps.Trim()) {
+    $runnerArgs += @("--duration", $Temps.Trim())
+} elseif ($Hours -gt 0) {
+    $computedMin = [math]::Round($Hours * 60, 2)
+    $runnerArgs += @("--max-session-min", "$computedMin")
+} else {
+    $runnerArgs += @("--max-session-min", "$MaxSessionMin")
+}
 if ($selectedModelId -and $effectiveBackend -ne "orchestrator") { $runnerArgs += @("--model", $selectedModelId) }
 if ($UrlContains) { $runnerArgs += @("--url-contains", $UrlContains) }
 if ($Vision) { $runnerArgs += "--vision" }
 if ($StopEngineOnExit) { $runnerArgs += "--stop-engine-on-exit" }
+if ($NoAdaptivePacing) { $runnerArgs += "--no-adaptive-pacing" }
 if ($DryRun) { $runnerArgs += "--dry-run" }
 if ($Remap) { $runnerArgs += "--remap" }
 if ($ResetContext) { $runnerArgs += "--reset-context" }
