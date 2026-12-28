@@ -16,6 +16,8 @@
     [switch]$Vision,
     [switch]$StopEngineOnExit,
     [switch]$NoAdaptivePacing,
+    [Alias("Redo")]
+    [switch]$Relancer,
     [switch]$DryRun,
     [switch]$Remap,
     [switch]$CaptureLesson,
@@ -205,6 +207,7 @@ if ($UrlContains) { $runnerArgs += @("--url-contains", $UrlContains) }
 if ($Vision) { $runnerArgs += "--vision" }
 if ($StopEngineOnExit) { $runnerArgs += "--stop-engine-on-exit" }
 if ($NoAdaptivePacing) { $runnerArgs += "--no-adaptive-pacing" }
+if ($Relancer) { $runnerArgs += "--redo" }
 if ($DryRun) { $runnerArgs += "--dry-run" }
 if ($Remap) { $runnerArgs += "--remap" }
 if ($ResetContext) { $runnerArgs += "--reset-context" }

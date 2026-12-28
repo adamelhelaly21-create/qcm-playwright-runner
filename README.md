@@ -42,6 +42,9 @@ cd qcm-playwright-runner
 .\run.ps1 -Heures 2
 .\run.ps1 -Minutes 90
 
+# Refaire les exercices déjà terminés (via 'Relancer', 1 fois chacun sans boucle)
+.\run.ps1 -Relancer -Temps 2h
+
 # Utiliser le moteur llama-server MTP d'Orchestrator (optionnel)
 .\run.ps1 -Backend orchestrator -Profile short
 .\run.ps1 -Backend orchestrator -Profile long -Vision -StopEngineOnExit

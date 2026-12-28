@@ -18,7 +18,7 @@ from typing import Any
 
 from playwright.sync_api import Browser, BrowserContext, Locator, Page, sync_playwright
 
-from audio_transcriber import AudioNetworkSniffer, LocalAudioTranscriber
+from audio_transcriber import AudioNetworkSniffer, LocalAudioTranscriber, install_audio_hooks
 from auto_mapper import (
     auto_map_page,
     detect_next_action_button_with_llm,
@@ -79,61 +79,67 @@ _EXTRACT_READING_CONTEXT_JS = """
   const roots = [
     document.querySelector('#rowMid'),
     document.querySelector('#trainingPartContent'),
+    document.querySelector('#questionWithTabs'),
     document.querySelector('main'),
   ].filter(Boolean);
   const root = roots[0];
   if (!root) return '';
 
-  // Clone logique par parcours : collecte tout texte de lecture significatif hors blocs questions / header / nav / boutons
-  const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'NAV', 'HEADER', 'FOOTER', 'BUTTON', 'INPUT', 'LABEL', 'SELECT', 'TEXTAREA']);
-  const isInsideExcluded = (el) => {
-    let cur = el;
-    while (cur && cur !== root) {
-      if (skipTags.has(cur.tagName)) return true;
-      const id = (cur.id || '').toLowerCase();
-      if (id === 'questionwithtabs' || id === 'question-wrapper' || id === 'question-header') return true;
-      const role = (cur.getAttribute && cur.getAttribute('role')) || '';
-      if (role === 'dialog' || role === 'navigation' || role === 'banner') return true;
-      const cls = (cur.className && typeof cur.className === 'string') ? cur.className : '';
-      if (/z-overlay|sticky.*top-0|sidebar/i.test(cls)) return true;
-      cur = cur.parentElement;
-    }
-    return false;
-  };
+  // Clone le conteneur principal et retire UNIQUEMENT les blocs questions individuels et le chrome UI
+  // (NE PAS exclure #questionWithTabs : en mode examen, le texte de lecture Part 6/7 est dedans !)
+  const clone = root.cloneNode(true);
+  const stripSel = [
+    "[id='question-wrapper']",
+    "[id='question-header']",
+    "[data-testid='sidebar']",
+    "[role='dialog']",
+    "[role='navigation']",
+    "[role='banner']",
+    "[role='tablist']",
+    "nav",
+    "header",
+    "footer",
+    "aside",
+    "button",
+    "input",
+    "select",
+    "textarea",
+    "label",
+    "script",
+    "style",
+    "noscript",
+    "svg",
+    "audio",
+    "video",
+    "[class*='z-overlay']",
+    "[class*='audio-player']",
+  ].join(',');
+  clone.querySelectorAll(stripSel).forEach(n => n.remove());
 
-  const isVisible = (el) => {
-    const st = window.getComputedStyle(el);
-    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 20 && r.height > 10;
-  };
+  // Retire aussi tout sous-élément explicitement masqué dans le DOM clone
+  clone.querySelectorAll("[hidden], [aria-hidden='true'], .hidden, .sr-only").forEach(n => n.remove());
 
-  const chunks = [];
+  const rawText = (clone.innerText || clone.textContent || '')
+    .replace(/\\r\\n/g, '\\n')
+    .replace(/[ \\t]+/g, ' ');
+
+  const lines = [];
   const seen = new Set();
-  const candidates = root.querySelectorAll('article, section, p, li, h1, h2, h3, h4, td, th, blockquote, pre, div');
-
-  for (const el of candidates) {
-    if (isInsideExcluded(el) || !isVisible(el)) continue;
-    // Ignore les gros conteneurs qui englobent des blocs questions
-    if (el.querySelector && el.querySelector("[id='question-wrapper'], [id='questionWithTabs'], input[type='radio']")) {
-      continue;
-    }
-    // Pour les divs, ne prendre que les feuilles de texte ou petits blocs sans enfants p/article/div
-    if (el.tagName === 'DIV' && el.querySelector('p, article, section, div, li')) {
-      continue;
-    }
-    const txt = (el.innerText || '').replace(/\\r\\n/g, '\\n').replace(/[ \\t]+/g, ' ').trim();
-    if (!txt || txt.length < 15) continue;
-    // Ignore les compteurs de type '0 / 30', '00:00 / 02:11', 'Entraînement 228'
-    if (/^\\d+\\s*\\/\\s*\\d+$/.test(txt) || /^\\d{2}:\\d{2}\\s*\\/\\s*\\d{2}:\\d{2}$/.test(txt)) continue;
-    if (/^(?:Entraînement|Training|Part|Question)\\s*\\d+$/i.test(txt)) continue;
-    if (seen.has(txt)) continue;
-    seen.add(txt);
-    chunks.push(txt);
+  for (const rawLine of rawText.split('\\n')) {
+    const ln = rawLine.trim();
+    if (!ln || ln.length < 3) continue;
+    // Ignore les compteurs UI ('0 / 30', '00:40:25', '00:00 / 02:11', 'Entraînement 228', 'Question 131')
+    if (/^\\d+\\s*\\/\\s*\\d+$/.test(ln)) continue;
+    if (/^\\d{1,2}:\\d{2}(?::\\d{2})?(?:\\s*\\/\\s*\\d{1,2}:\\d{2})?$/.test(ln)) continue;
+    if (/^(?:Entraînement|Training|Part|Partie|Question|Section|Exercice|Exercise)\\s*\\d+(?:\\s*(?:sur|of|\\/)\\s*\\d+)?$/i.test(ln)) continue;
+    if (/^(?:S[ée]lectionnez la bonne r[ée]ponse|Listen to the audio.*)$/i.test(ln)) continue;
+    if (seen.has(ln) && ln.length < 40) continue;
+    seen.add(ln);
+    lines.push(ln);
   }
 
-  const joined = chunks.join('\\n');
-  return joined.length >= 60 ? joined.slice(0, 8000) : '';
+  const joined = lines.join('\\n').trim();
+  return joined.length >= 45 ? joined.slice(0, 10000) : '';
 }
 """
 
@@ -384,6 +390,7 @@ class SessionState:
     current_task_key: str = ""
     completed_task_keys: set[str] = field(default_factory=set)
     next_activity_allotted_sec: float | None = None
+    redo_completed: bool = False
     questions_answered: int = 0
     fill_blanks_answered: int = 0
     dropdowns_answered: int = 0
@@ -771,7 +778,7 @@ def select_active_page(browser: Browser, url_contains: str | None = None) -> tup
 
 def install_visibility_keep_visible(context: BrowserContext, page: Page) -> None:
     """Injecte le script visibilityState='visible' pour futures navigations et page courante."""
-    context.add_init_script(VISIBILITY_INIT_SCRIPT)
+    context.add_init_script(f"({VISIBILITY_INIT_SCRIPT.strip()})();")
     try:
         page.evaluate(VISIBILITY_INIT_SCRIPT)
     except Exception as exc:
@@ -1235,9 +1242,34 @@ def capture_question_image_base64(
                 pass
 
 
+_EXAM_GUIDELINES_RE = re.compile(
+    r"(?:section\s+[12]\s+sur\s+2|pas\s+de\s+point\s+n[ée]gatif|livret\s+d['’]examen|"
+    r"griser\s+les\s+cases|feuille\s+de\s+r[ée]ponses|dur[ée]e\s+de\s+l['’][ée]preuve|"
+    r"instructions?\s+de\s+l['’]examen|consignes?\s+(?:de\s+l['’][ée]preuve|g[ée]n[ée]rales)|"
+    r"ex\s*5\s*[-–]\s*phrases\s+[àa]\s+trous|vous\s+allez\s+[ée]couter\s+des\s+enregistrements|"
+    r"no\s+negative\s+points|exam\s+guidelines)",
+    re.IGNORECASE,
+)
+
+
+def _is_exam_guidelines_page(page: Page, text: str = "") -> bool:
+    """Détecte un écran de consignes d'examen (à ne JAMAIS stocker comme fiche de vocabulaire !)."""
+    url = (page.url or "").lower()
+    if "/exam/" in url or "/mock-exam/" in url:
+        return True
+    try:
+        if page.locator("[data-testid='guidelines-description'], [data-testid*='guideline']").count() > 0:
+            return True
+    except Exception:
+        pass
+    if text and _EXAM_GUIDELINES_RE.search(text):
+        return True
+    return False
+
+
 def capture_lesson_sheet(page: Page, lesson_file: Path | None = None) -> str:
-    """Capture le texte d'une fiche de vocabulaire / leçon affichée avant l'exercice (jamais un planning/menu)."""
-    if _NON_LESSON_URL_RE.search(page.url or ""):
+    """Capture le texte d'une fiche de vocabulaire / leçon affichée avant l'exercice (jamais un planning ni des consignes d'examen)."""
+    if _NON_LESSON_URL_RE.search(page.url or "") or _is_exam_guidelines_page(page):
         return ""
     try:
         raw = page.evaluate(_CAPTURE_LESSON_SHEET_JS) or ""
@@ -1246,8 +1278,8 @@ def capture_lesson_sheet(page: Page, lesson_file: Path | None = None) -> str:
         logger.warning("Capture de la fiche de vocabulaire échouée : %s", exc)
         return ""
 
-    # Une vraie fiche de vocabulaire/cours contient un texte substantiel (>= 250 caractères)
-    if not text or len(text) < 250:
+    # Une vraie fiche de vocabulaire/cours contient un texte substantiel (>= 250 caractères) et pas des consignes d'examen
+    if not text or len(text) < 250 or _EXAM_GUIDELINES_RE.search(text):
         return ""
 
     if lesson_file is not None:
@@ -1616,7 +1648,7 @@ def extract_reading_context(page: Page, selectors: dict[str, Any]) -> str:
     try:
         reading_tabs = _all_visible_locators(
             page,
-            "#rowMid [role='tab'], #trainingPartContent [role='tab']",
+            "#rowMid [role='tab'], #trainingPartContent [role='tab'], #questionWithTabs [role='tab'], main [role='tab'], [data-testid*='document-tab'], [data-testid*='text-tab']",
         )
         doc_tabs: list[tuple[Locator, str]] = []
         for tab in reading_tabs:
@@ -2313,7 +2345,7 @@ def wait_for_next_page_dom_ready(
         page.wait_for_timeout(250)
 
 
-def _is_clickable_nav_button(loc: Locator) -> bool:
+def _is_clickable_nav_button(loc: Locator, *, allow_redo: bool = False) -> bool:
     """Vérifie qu'un bouton de navigation est actif et ne correspond pas à une action de recul/skip."""
     try:
         if loc.is_disabled():
@@ -2321,8 +2353,12 @@ def _is_clickable_nav_button(loc: Locator) -> bool:
     except Exception:
         pass
     txt = _safe_inner_text(loc).lower()
-    if any(bad in txt for bad in _FORBIDDEN_NAV_TEXT):
-        return False
+    redo_words = ("relancer", "refaire", "recommencer", "réessayer", "retry")
+    for bad in _FORBIDDEN_NAV_TEXT:
+        if allow_redo and bad in redo_words:
+            continue
+        if bad in txt:
+            return False
     return True
 
 
@@ -2347,8 +2383,22 @@ _DETECT_STUDY_ACTIVITY_JS = """
   });
   if (visibleRadios.length >= 2) return { is_study_activity: false };
 
-  // Cherche d'abord un tiroir/modale/panneau d'activité ouvert par-dessus la page (ex. fiche grammaire sur /user-plannings/...)
+  // S'il s'agit d'un écran de consignes d'examen (ex. 'Listening / Reading - Section 1 sur 2'), ce n'est PAS une fiche de vocabulaire
+  if (document.querySelector("[data-testid='guidelines-description'], [data-testid*='guideline']")) {
+    return { is_study_activity: false };
+  }
+  const pageUrlLow = (window.location.href || '').toLowerCase();
   const bodyTxt = (document.body ? (document.body.innerText || '') : '');
+  if ((pageUrlLow.includes('/exam/') || pageUrlLow.includes('/mock-exam/'))
+      && !/quitter\\s+l['’]activit[ée]\\s+sans\\s+la\\s+valider/i.test(bodyTxt)) {
+    return { is_study_activity: false };
+  }
+  if (/section\\s+[12]\\s+sur\\s+2|pas\\s+de\\s+point\\s+n[ée]gatif|livret\\s+d['’]examen|griser\\s+les\\s+cases/i.test(bodyTxt)
+      && !/quitter\\s+l['’]activit[ée]\\s+sans\\s+la\\s+valider/i.test(bodyTxt)) {
+    return { is_study_activity: false };
+  }
+
+  // Cherche d'abord un tiroir/modale/panneau d'activité ouvert par-dessus la page (ex. fiche grammaire sur /user-plannings/...)
   const hasLeaveWithoutValidate = /quitter\\s+l['’]activit[ée]\\s+sans\\s+la\\s+valider|leave\\s+without\\s+validat/i.test(bodyTxt);
 
   const overlayCandidates = Array.from(
@@ -2750,6 +2800,7 @@ _FIND_PLANNING_TARGET_JS = """
 (opts) => {
   const completedKeys = new Set(Array.isArray(opts && opts.completedKeys) ? opts.completedKeys : []);
   const allowGenericCards = Boolean(opts && opts.allowGenericCards);
+  const redoMode = Boolean(opts && opts.redoMode);
   document.querySelectorAll("[data-qcm-plan-target]").forEach(e => e.removeAttribute("data-qcm-plan-target"));
 
   const mainRoot = document.querySelector('main') || document.body;
@@ -2774,14 +2825,48 @@ _FIND_PLANNING_TARGET_JS = """
     return false;
   };
   const norm = (el) => (el ? (el.innerText || el.textContent || '') : '').replace(/\\s+/g, ' ').trim();
-  const makeTaskKey = (el, txt) => {
+  const activityStartRe = /^(?:commencer|d[ée]marrer|continuer|s['’]entra[îi]ner|lancer|start|continue|ouvrir|acc[ée]der)$/i;
+  const redoActionRe = /^(?:relancer|refaire|recommencer|r[ée]essayer|restart|retry|redo|retake)$/i;
+  const anyActionBtnRe = /^(?:commencer|d[ée]marrer|continuer|s['’]entra[îi]ner|lancer|start|continue|ouvrir|acc[ée]der|relancer|refaire|recommencer|r[ée]essayer|restart|retry|redo|retake)$/i;
+  const forbiddenRe = redoMode
+    ? /changer de parcours|mes parcours|cr[ée]er un parcours|ajouter un nouvel|retour|quitter|accueil|pr[ée]c[ée]dent|correction|voir le r[ée]sultat|passer\\b/i
+    : /changer de parcours|mes parcours|cr[ée]er un parcours|ajouter un nouvel|retour|quitter|accueil|pr[ée]c[ée]dent|correction|voir le r[ée]sultat|r[ée]essayer|recommencer|refaire|relancer|passer\\b/i;
+
+  const findEnclosingRow = (btn) => {
+    let best = btn;
+    let cur = btn.parentElement;
+    for (let depth = 0; depth < 5 && cur && cur !== mainRoot && cur !== document.body; depth++) {
+      const actionBtns = Array.from(cur.querySelectorAll("button, a, [role='button']"))
+        .filter(b => isVisible(b) && anyActionBtnRe.test(norm(b)));
+      if (actionBtns.length === 1) {
+        best = cur;
+      } else if (actionBtns.length > 1) {
+        break;
+      }
+      cur = cur.parentElement;
+    }
+    return best;
+  };
+
+  const cleanRowIdentity = (txt) => (txt || '')
+    .toLowerCase()
+    .replace(/(?:relancer|refaire|recommencer|r[ée]essayer|commencer|d[ée]marrer|continuer|lancer|voir la correction|correction|valid[ée]e?|termin[ée]e?)/gi, ' ')
+    .replace(/\\b\\d{2}\\/\\d{2}\\/\\d{4}\\b/g, ' ')
+    .replace(/\\b\\d{1,3}\\s*%/g, ' ')
+    .replace(/\\s+/g, ' ')
+    .trim()
+    .slice(0, 70);
+
+  const makeTaskKey = (el, txt, rowEl, ordinalTag) => {
     const href = (el.getAttribute && el.getAttribute('href')) || '';
     if (href && !href.startsWith('#')) return `href:${href.split('#')[0].toLowerCase()}`;
-    return `txt:${(txt || '').toLowerCase().slice(0, 80)}`;
+    const basis = cleanRowIdentity(rowEl ? norm(rowEl) : txt) || (txt || '').toLowerCase().slice(0, 70);
+    return ordinalTag ? `row:${basis}#${ordinalTag}` : `txt:${basis}`;
   };
-  const isAlreadyDoneInSession = (el, txt) => completedKeys.has(makeTaskKey(el, txt));
-  const forbiddenRe = /changer de parcours|mes parcours|cr[ée]er un parcours|ajouter un nouvel|retour|quitter|accueil|pr[ée]c[ée]dent|correction|voir le r[ée]sultat|r[ée]essayer|recommencer|refaire|passer\\b/i;
-  const activityStartRe = /^(?:commencer|d[ée]marrer|continuer|s['’]entra[îi]ner|lancer|start|continue|ouvrir|acc[ée]der)$/i;
+  const isAlreadyDoneInSession = (el, txt, rowEl, ordinalTag) => {
+    const k = makeTaskKey(el, txt, rowEl, ordinalTag);
+    return completedKeys.has(k);
+  };
   const completedTextRe = /(?:(?:^|\\D)100\\s*%|termin[ée]e?|compl[ée]t[ée]e?|completed|valid[ée]e?|refaire|recommencer|revoir|voir la correction|correction|score\\s*:)/i;
   const scorePctRe = /(?:^|\\D)(?:100|[1-9]\\d?)\\s*%/;
 
@@ -2841,177 +2926,197 @@ _FIND_PLANNING_TARGET_JS = """
 
   // 2. Si une liste de modules existe sur cette page : ORDRE STRICT OBLIGATOIRE (jamais sauter au module suivant !)
   if (modules.length > 0) {
-    const firstIdx = modules.findIndex(m => m.done < m.total);
-    if (firstIdx === -1) {
+    const candidateModIndices = [];
+    if (redoMode) {
+      for (let i = 0; i < modules.length; i++) candidateModIndices.push(i);
+    } else {
+      const firstIdx = modules.findIndex(m => m.done < m.total);
+      if (firstIdx !== -1) candidateModIndices.push(firstIdx);
+    }
+    if (candidateModIndices.length === 0) {
       return { kind: 'all_done', summary };
     }
-    const mod = modules[firstIdx];
-    const nextMod = modules[firstIdx + 1] || null;
 
-    if (!mod.expanded) {
-      mod.el.setAttribute('data-qcm-plan-target', '1');
-      return {
-        kind: 'module_expand',
-        text: mod.txt.slice(0, 90),
-        summary,
-        module_num: mod.num,
-        selector: "[data-qcm-plan-target='1']",
-      };
-    }
-
-    // Le 1er module incomplet (ex. M4 5/8) est DÉJÀ déplié : localise son panneau d'activités (4 stratégies)
     const modSet = new Set(modules.map(m => m.el));
-    const containsOtherModule = (node) => {
-      if (!node) return false;
-      for (const m of modules) {
-        if (m.el !== mod.el && (node === m.el || node.contains(m.el))) return true;
-      }
-      return false;
-    };
-
-    let panel = null;
-    // Stratégie 2a : aria-controls
-    const ctrlId = mod.el.getAttribute('aria-controls');
-    if (ctrlId) {
-      const ctrlEl = document.getElementById(ctrlId);
-      if (ctrlEl && isVisible(ctrlEl) && !containsOtherModule(ctrlEl)) {
-        panel = ctrlEl;
-      }
-    }
-    // Stratégie 2b : frère suivant direct ou frère du parent
-    if (!panel && mod.el.nextElementSibling && isVisible(mod.el.nextElementSibling) && !containsOtherModule(mod.el.nextElementSibling)) {
-      panel = mod.el.nextElementSibling;
-    }
-    if (!panel && mod.el.parentElement && mod.el.parentElement.nextElementSibling
-        && isVisible(mod.el.parentElement.nextElementSibling)
-        && !containsOtherModule(mod.el.parentElement.nextElementSibling)) {
-      panel = mod.el.parentElement.nextElementSibling;
-    }
-    // Stratégie 2c : remonter STRICTEMENT depuis parentElement (JAMAIS mod.el.closest('[data-testid]') qui renvoyait mod.el !)
-    if (!panel) {
-      let anc = mod.el.parentElement;
-      for (let depth = 0; depth < 5 && anc && anc !== mainRoot && anc !== document.body; depth++) {
-        if (containsOtherModule(anc)) break;
-        const txt = norm(anc);
-        if (txt.length > mod.txt.length + 15) {
-          panel = anc;
-          break;
+    for (const modIdx of candidateModIndices) {
+      const mod = modules[modIdx];
+      const nextMod = modules[modIdx + 1] || null;
+      const containsOtherModule = (node) => {
+        if (!node) return false;
+        for (const m of modules) {
+          if (m.el !== mod.el && (node === m.el || node.contains(m.el))) return true;
         }
-        anc = anc.parentElement;
-      }
-    }
+        return false;
+      };
 
-    const minY = mod.rect.bottom - 6;
-    const maxY = nextMod ? (nextMod.rect.top + 8) : 1e9;
-
-    // Collecte les cartes/boutons d'activités à l'intérieur du panneau OU dans la bande verticale [mod.bottom, nextMod.top]
-    const searchScope = panel || mainRoot;
-    const rawNodes = Array.from(
-      searchScope.querySelectorAll("a, button, [role='button'], [tabindex='0'], [class*='cursor-pointer'], [data-testid*='activity'], li")
-    );
-
-    const candidates = [];
-    for (const el of rawNodes) {
-      if (el === mod.el || mod.el.contains(el) || modSet.has(el)) continue;
-      if (containsOtherModule(el)) continue;
-      if (!isVisible(el) || isSidebarOrHeader(el) || el.disabled) continue;
-      const r = el.getBoundingClientRect();
-      if (!panel) {
-        if (r.top < minY || r.bottom > maxY) continue;
-      }
-      if (r.height < 20 || r.width < 40) continue;
-      const t = norm(el);
-      if (!t || t.length < 3 || t.length > 350 || forbiddenRe.test(t)) continue;
-      // Ignore les conteneurs de liste englobant plusieurs cartes
-      const tag = el.tagName.toLowerCase();
-      if (tag === 'div' && el.querySelectorAll("a, button, [role='button'], li").length >= 2) continue;
-      const st = window.getComputedStyle(el);
-      const isInteractive = ['a', 'button'].includes(tag)
-        || el.getAttribute('role') === 'button'
-        || el.getAttribute('tabindex') === '0'
-        || st.cursor === 'pointer'
-        || (el.getAttribute('data-testid') || '').toLowerCase().includes('activity');
-      if (!isInteractive) {
-        // Si c'est un <li> non directement cliquable, ne le garde que s'il n'a pas de bouton enfant interactif
-        if (tag === 'li' && !el.querySelector("a, button, [role='button'], [class*='cursor-pointer']")) {
-          // continue as fallback card
-        } else {
-          continue;
-        }
-      }
-      candidates.push({ el, text: t, rect: r, completed: isCardCompleted(el) });
-    }
-
-    // Déduplique les candidats imbriqués (si un parent ET son enfant bouton matchent, garde le bouton d'action ou la carte)
-    const deduped = [];
-    for (const c of candidates) {
-      // Si un autre candidat est un enfant bouton d'action explicite ("Commencer", "Continuer", ...) à l'intérieur de c, préférer l'enfant
-      const childAction = candidates.find(other => other !== c && c.el.contains(other.el) && activityStartRe.test(other.text));
-      if (childAction) {
-        // Propage l'état completed de la carte parente vers le bouton enfant
-        if (c.completed) childAction.completed = true;
-        continue;
-      }
-      // Si un ancêtre déjà dans candidates n'a pas de bouton d'action explicite et contient c, ignorer le petit enfant redondant
-      const parentCard = candidates.find(other => other !== c && other.el.contains(c.el) && !activityStartRe.test(c.text));
-      if (parentCard && !activityStartRe.test(c.text)) continue;
-      deduped.push(c);
-    }
-
-    deduped.sort((a, b) => (a.rect.top - b.rect.top) || (a.rect.left - b.rect.left));
-
-    if (deduped.length > 0) {
-      const completedCount = deduped.filter(c => c.completed).length;
-      let chosen = null;
-      let pickReason = 'first_uncompleted';
-
-      // Si aucun marqueur "terminé" n'a été détecté alors que mod.done > 0 et qu'on a bien toutes les cartes du module,
-      // prendre directement la (mod.done)-ième carte (index 0-based = prochaine activité dans l'ordre !)
-      if (completedCount === 0 && mod.done > 0 && mod.done < deduped.length && deduped.length >= mod.total) {
-        chosen = deduped[mod.done];
-        pickReason = `order_index_${mod.done + 1}_of_${deduped.length}`;
-      } else {
-        chosen = deduped.find(c => !c.completed) || null;
-      }
-
-      if (chosen) {
-        chosen.el.setAttribute('data-qcm-plan-target', '1');
+      if (!mod.expanded) {
+        if (redoMode && completedKeys.has(`mod_done:M${mod.num}`)) continue;
+        mod.el.setAttribute('data-qcm-plan-target', '1');
         return {
-          kind: 'module_activity',
-          text: chosen.text.slice(0, 90),
+          kind: 'module_expand',
+          text: mod.txt.slice(0, 90),
           summary,
           module_num: mod.num,
-          pick_reason: pickReason,
-          found_cards: deduped.length,
-          completed_cards: completedCount,
           selector: "[data-qcm-plan-target='1']",
+        };
+      }
+
+      // Module déjà déplié : localise son panneau d'activités (4 stratégies)
+      let panel = null;
+      const ctrlId = mod.el.getAttribute('aria-controls');
+      if (ctrlId) {
+        const ctrlEl = document.getElementById(ctrlId);
+        if (ctrlEl && isVisible(ctrlEl) && !containsOtherModule(ctrlEl)) {
+          panel = ctrlEl;
+        }
+      }
+      if (!panel && mod.el.nextElementSibling && isVisible(mod.el.nextElementSibling) && !containsOtherModule(mod.el.nextElementSibling)) {
+        panel = mod.el.nextElementSibling;
+      }
+      if (!panel && mod.el.parentElement && mod.el.parentElement.nextElementSibling
+          && isVisible(mod.el.parentElement.nextElementSibling)
+          && !containsOtherModule(mod.el.parentElement.nextElementSibling)) {
+        panel = mod.el.parentElement.nextElementSibling;
+      }
+      if (!panel) {
+        let anc = mod.el.parentElement;
+        for (let depth = 0; depth < 5 && anc && anc !== mainRoot && anc !== document.body; depth++) {
+          if (containsOtherModule(anc)) break;
+          const txt = norm(anc);
+          if (txt.length > mod.txt.length + 15) {
+            panel = anc;
+            break;
+          }
+          anc = anc.parentElement;
+        }
+      }
+
+      const minY = mod.rect.bottom - 6;
+      const maxY = nextMod ? (nextMod.rect.top + 8) : 1e9;
+      const searchScope = panel || mainRoot;
+      const rawNodes = Array.from(
+        searchScope.querySelectorAll("a, button, [role='button'], [tabindex='0'], [class*='cursor-pointer'], [data-testid*='activity'], li")
+      );
+
+      const candidates = [];
+      for (const el of rawNodes) {
+        if (el === mod.el || mod.el.contains(el) || modSet.has(el)) continue;
+        if (containsOtherModule(el)) continue;
+        if (!isVisible(el) || isSidebarOrHeader(el) || el.disabled) continue;
+        const r = el.getBoundingClientRect();
+        if (!panel && (r.top < minY || r.bottom > maxY)) continue;
+        if (r.height < 20 || r.width < 40) continue;
+        const t = norm(el);
+        if (!t || t.length < 3 || t.length > 350 || forbiddenRe.test(t)) continue;
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'div' && el.querySelectorAll("a, button, [role='button'], li").length >= 2) continue;
+        const st = window.getComputedStyle(el);
+        const isInteractive = ['a', 'button'].includes(tag)
+          || el.getAttribute('role') === 'button'
+          || el.getAttribute('tabindex') === '0'
+          || st.cursor === 'pointer'
+          || (el.getAttribute('data-testid') || '').toLowerCase().includes('activity');
+        if (!isInteractive) {
+          if (tag === 'li' && !el.querySelector("a, button, [role='button'], [class*='cursor-pointer']")) {
+            // fallback card
+          } else {
+            continue;
+          }
+        }
+        candidates.push({ el, text: t, rect: r, completed: isCardCompleted(el), rowEl: findEnclosingRow(el) });
+      }
+
+      const actionRe = redoMode ? anyActionBtnRe : activityStartRe;
+      const deduped = [];
+      for (const c of candidates) {
+        const childAction = candidates.find(other => other !== c && c.el.contains(other.el) && actionRe.test(other.text));
+        if (childAction) {
+          if (c.completed) childAction.completed = true;
+          childAction.rowEl = c.el;
+          continue;
+        }
+        const parentCard = candidates.find(other => other !== c && other.el.contains(c.el) && !actionRe.test(c.text));
+        if (parentCard && !actionRe.test(c.text)) continue;
+        deduped.push(c);
+      }
+
+      deduped.sort((a, b) => (a.rect.top - b.rect.top) || (a.rect.left - b.rect.left));
+
+      if (deduped.length > 0) {
+        const completedCount = deduped.filter(c => c.completed).length;
+        let chosen = null;
+        let chosenIdx = -1;
+        let pickReason = redoMode ? 'redo_next' : 'first_uncompleted';
+
+        if (redoMode) {
+          for (let ci = 0; ci < deduped.length; ci++) {
+            const c = deduped[ci];
+            const tagId = `M${mod.num}_${ci + 1}`;
+            if (!isAlreadyDoneInSession(c.el, c.text, c.rowEl, tagId)) {
+              chosen = c;
+              chosenIdx = ci;
+              break;
+            }
+          }
+          if (!chosen) {
+            // Toutes les activités de ce module ont déjà été refaites dans cette session -> passer au module suivant !
+            continue;
+          }
+        } else if (completedCount === 0 && mod.done > 0 && mod.done < deduped.length && deduped.length >= mod.total) {
+          chosen = deduped[mod.done];
+          chosenIdx = mod.done;
+          pickReason = `order_index_${mod.done + 1}_of_${deduped.length}`;
+        } else {
+          chosenIdx = deduped.findIndex((c, ci) => !c.completed && !isAlreadyDoneInSession(c.el, c.text, c.rowEl, `M${mod.num}_${ci + 1}`));
+          chosen = chosenIdx >= 0 ? deduped[chosenIdx] : null;
+        }
+
+        if (chosen) {
+          const tagId = `M${mod.num}_${chosenIdx + 1}`;
+          const rowTxt = norm(chosen.rowEl || chosen.el);
+          chosen.el.setAttribute('data-qcm-plan-target', '1');
+          return {
+            kind: redoMode ? 'module_activity_redo' : 'module_activity',
+            text: (rowTxt || chosen.text).slice(0, 90),
+            card_text: rowTxt.slice(0, 220),
+            task_key: makeTaskKey(chosen.el, chosen.text, chosen.rowEl, tagId),
+            summary,
+            module_num: mod.num,
+            pick_reason: pickReason,
+            found_cards: deduped.length,
+            completed_cards: completedCount,
+            selector: "[data-qcm-plan-target='1']",
+          };
+        }
+      }
+
+      if (!redoMode) {
+        const diagNodes = Array.from((panel || mainRoot).querySelectorAll('*'))
+          .filter(el => {
+            if (el === mod.el || mod.el.contains(el) || !isVisible(el) || isSidebarOrHeader(el)) return false;
+            const r = el.getBoundingClientRect();
+            if (!panel && (r.top < minY || r.bottom > maxY)) return false;
+            const t = norm(el);
+            return t.length >= 3 && t.length <= 120 && el.children.length <= 4;
+          })
+          .slice(0, 8)
+          .map(el => `${el.tagName.toLowerCase()}[tid=${el.getAttribute('data-testid') || '-'},cur=${window.getComputedStyle(el).cursor}]:${norm(el).slice(0, 40)}`);
+
+        return {
+          kind: 'module_open_no_items',
+          summary,
+          module_num: mod.num,
+          band_min_y: minY,
+          band_max_y: nextMod ? maxY : null,
+          diag: diagNodes.join(' | '),
         };
       }
     }
 
-    // Diagnostic compact pour comprendre le DOM du panneau M_k sans jamais sauter au module suivant
-    const diagNodes = Array.from((panel || mainRoot).querySelectorAll('*'))
-      .filter(el => {
-        if (el === mod.el || mod.el.contains(el) || !isVisible(el) || isSidebarOrHeader(el)) return false;
-        const r = el.getBoundingClientRect();
-        if (!panel && (r.top < minY || r.bottom > maxY)) return false;
-        const t = norm(el);
-        return t.length >= 3 && t.length <= 120 && el.children.length <= 4;
-      })
-      .slice(0, 8)
-      .map(el => `${el.tagName.toLowerCase()}[tid=${el.getAttribute('data-testid') || '-'},cur=${window.getComputedStyle(el).cursor}]:${norm(el).slice(0, 40)}`);
-
-    return {
-      kind: 'module_open_no_items',
-      summary,
-      module_num: mod.num,
-      band_min_y: minY,
-      band_max_y: nextMod ? maxY : null,
-      diag: diagNodes.join(' | '),
-    };
+    return { kind: 'all_done', summary };
   }
 
-  // 3. Page hors liste de modules (tout environnement : catalogue, entraînement, examens, autre plateforme QCM)
+  // 3. Page hors liste de modules (tout environnement : Examens blancs, Entraînements, catalogue, autre plateforme QCM)
   const taskLinkSel = [
     "a[href*='/activity/']",
     "a[href*='/content/']",
@@ -3026,51 +3131,59 @@ _FIND_PLANNING_TARGET_JS = """
     "a[href*='/chapter/']",
     "a[href*='/unit/']",
   ].join(', ');
+  let linkOrd = 0;
   for (const a of Array.from(mainRoot.querySelectorAll(taskLinkSel))) {
     if (!isVisible(a) || isSidebarOrHeader(a)) continue;
     const href = (a.getAttribute('href') || '').toLowerCase();
     if (/\\/result(?:$|[/?#])/.test(href)) continue;
     const txt = norm(a);
     if (!txt || forbiddenRe.test(txt)) continue;
+    linkOrd += 1;
     const rawCard = a.parentElement ? (a.parentElement.closest('li, article, section') || a.parentElement) : a;
     const card = (rawCard && rawCard.querySelectorAll('a[href]').length <= 1) ? rawCard : a;
-    if (isCardCompleted(card) || isAlreadyDoneInSession(a, txt)) continue;
+    if (!redoMode && isCardCompleted(card)) continue;
+    if (isAlreadyDoneInSession(a, txt, card, `L${linkOrd}`)) continue;
     a.setAttribute('data-qcm-plan-target', '1');
     return {
-      kind: 'activity_link',
+      kind: redoMode ? 'redo_button' : 'activity_link',
       text: txt.slice(0, 90),
       card_text: norm(card).slice(0, 220),
-      task_key: makeTaskKey(a, txt),
+      task_key: makeTaskKey(a, txt, card, `L${linkOrd}`),
       selector: "[data-qcm-plan-target='1']",
     };
   }
 
+  // Boutons d'action directe : en mode normal 'Commencer'/'Lancer'/'Continuer', en mode redo AUSSI 'Relancer'/'Refaire'/'Recommencer'
+  const btnMatcher = redoMode ? anyActionBtnRe : activityStartRe;
+  let btnOrd = 0;
   for (const btn of Array.from(mainRoot.querySelectorAll("button, a, [role='button']"))) {
     if (!isVisible(btn) || isSidebarOrHeader(btn) || btn.disabled) continue;
     const txt = norm(btn);
     if (!txt || forbiddenRe.test(txt)) continue;
-    if (activityStartRe.test(txt)) {
-      const rawCard = btn.parentElement ? (btn.parentElement.closest('li, article, section') || btn.parentElement) : btn;
-      const card = (rawCard && rawCard.querySelectorAll("button, a[href]").length <= 2) ? rawCard : btn;
-      const cardTxt = norm(card);
-      if (isAlreadyDoneInSession(btn, cardTxt || txt)) continue;
+    if (btnMatcher.test(txt)) {
+      btnOrd += 1;
+      const row = findEnclosingRow(btn);
+      const rowTxt = norm(row);
+      const isRedoBtn = redoActionRe.test(txt);
+      if (isAlreadyDoneInSession(btn, txt, row, `B${btnOrd}`)) continue;
       btn.setAttribute('data-qcm-plan-target', '1');
       return {
-        kind: 'start_button',
-        text: txt.slice(0, 90),
-        card_text: cardTxt.slice(0, 220),
-        task_key: makeTaskKey(btn, cardTxt || txt),
+        kind: isRedoBtn ? 'redo_button' : 'start_button',
+        text: (rowTxt && row !== btn ? `${rowTxt.slice(0, 65)} [${txt}]` : txt).slice(0, 90),
+        card_text: rowTxt.slice(0, 220),
+        task_key: makeTaskKey(btn, txt, row, `B${btnOrd}`),
         selector: "[data-qcm-plan-target='1']",
       };
     }
   }
 
-  // 4. Cartes/lignes cliquables génériques dans <main> (tout site/section sans lien explicite ni bouton 'Commencer')
+  // 4. Cartes/lignes cliquables génériques dans <main> (tout site/section sans lien explicite ni bouton)
   if (allowGenericCards) {
     const genericUiRe = /filtre|filter|trier|sort|recherch|search|param[èe]tre|setting|profil|profile|compte|account|aide|help|faq|langue|language|notification|statistique|stat|d[ée]connexion|logout|abonnement|tarif|pricing|tous|all$/i;
     const genericNodes = Array.from(
       mainRoot.querySelectorAll("a[href], [data-testid*='activity'], [data-testid*='exercise'], [data-testid*='training'], [data-testid*='card'], [class*='cursor-pointer']")
     );
+    let genOrd = 0;
     for (const el of genericNodes) {
       if (!isVisible(el) || isSidebarOrHeader(el) || el.disabled) continue;
       if (el.closest('nav, [role="tablist"], form')) continue;
@@ -3082,13 +3195,15 @@ _FIND_PLANNING_TARGET_JS = """
       if (!txt || txt.length < 4 || txt.length > 260) continue;
       if (forbiddenRe.test(txt) || genericUiRe.test(txt)) continue;
       if (el.tagName === 'DIV' && el.querySelectorAll('a[href], button, li').length >= 3) continue;
-      if (isCardCompleted(el) || isAlreadyDoneInSession(el, txt)) continue;
+      genOrd += 1;
+      if (!redoMode && isCardCompleted(el)) continue;
+      if (isAlreadyDoneInSession(el, txt, el, `G${genOrd}`)) continue;
       el.setAttribute('data-qcm-plan-target', '1');
       return {
-        kind: 'generic_task',
+        kind: redoMode ? 'redo_button' : 'generic_task',
         text: txt.slice(0, 90),
         card_text: txt.slice(0, 220),
-        task_key: makeTaskKey(el, txt),
+        task_key: makeTaskKey(el, txt, el, `G${genOrd}`),
         selector: "[data-qcm-plan-target='1']",
       };
     }
@@ -3099,23 +3214,63 @@ _FIND_PLANNING_TARGET_JS = """
 """
 
 
+def _confirm_redo_modal_if_present(page: Page) -> bool:
+    """Si cliquer sur 'Relancer' ouvre une modale de confirmation ('Êtes-vous sûr ?'), la valide."""
+    js = """
+    () => {
+      const dialogs = Array.from(document.querySelectorAll("[role='dialog'], [role='alertdialog'], [aria-modal='true'], div.fixed.inset-0"));
+      const okRe = /^(?:relancer|confirmer|oui|recommencer|refaire|d[ée]marrer|continuer|confirm|yes|restart|retry)$/i;
+      const badRe = /annuler|non|fermer|cancel|close|quitter|sans\\s+la\\s+valider/i;
+      for (const dlg of dialogs) {
+        const st = window.getComputedStyle(dlg);
+        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+        const txt = (dlg.innerText || '').toLowerCase();
+        if (/quitter l['’]activit[ée] sans la valider/.test(txt)) continue;
+        if (txt.length > 600) continue;
+        for (const btn of Array.from(dlg.querySelectorAll('button'))) {
+          if (btn.disabled) continue;
+          const r = btn.getBoundingClientRect();
+          if (r.width <= 12 || r.height <= 12) continue;
+          const bt = (btn.innerText || '').replace(/\\s+/g, ' ').trim();
+          if (!bt || badRe.test(bt)) continue;
+          if (okRe.test(bt)) {
+            btn.click();
+            return bt;
+          }
+        }
+      }
+      return '';
+    }
+    """
+    try:
+        clicked = str(page.evaluate(js) or "").strip()
+        if clicked:
+            logger.info("Modale de confirmation 'Relancer' validée (%r).", clicked)
+            page.wait_for_timeout(400)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _find_uncompleted_planning_target(
     page: Page,
     llm: LocalLLMClient | None = None,
     auto_mode: bool = False,
     state: SessionState | None = None,
     allow_generic_cards: bool = False,
+    redo_mode: bool = False,
 ) -> tuple[Locator | None, str, str, bool, dict[str, Any]]:
-    """Sur TOUT environnement (planning, entraînement, catalogue, LMS), trouve la prochaine tâche dans l'ordre strict.
-
-    Retourne (locator, selector, planning_summary_sig, handled_planning_page, meta).
-    Si handled_planning_page=True et locator=None, l'appelant NE DOIT PAS sauter vers un autre module via LLM global.
-    """
+    """Sur TOUT environnement (planning, entraînement, examens, catalogue, LMS), trouve la prochaine tâche (ou 'Relancer')."""
     completed_list = sorted(state.completed_task_keys) if state is not None else []
     try:
         info = page.evaluate(
             _FIND_PLANNING_TARGET_JS,
-            {"completedKeys": completed_list, "allowGenericCards": allow_generic_cards},
+            {
+                "completedKeys": completed_list,
+                "allowGenericCards": allow_generic_cards,
+                "redoMode": redo_mode,
+            },
         )
     except Exception as exc:
         logger.debug("Evaluation _FIND_PLANNING_TARGET_JS échouée : %s", exc)
@@ -3126,18 +3281,22 @@ def _find_uncompleted_planning_target(
     summary = str(info.get("summary") or "")
     kind = str(info.get("kind") or "none")
     if summary:
-        logger.info("Planning modules (ordre strict) : %s", summary)
+        logger.info("Planning modules (ordre strict%s) : %s", ", mode Relancer" if redo_mode else "", summary)
 
     if kind == "all_done":
-        logger.info("Planning : tous les modules de ce parcours sont terminés !")
+        logger.info(
+            "Planning : tous les exercices %s sont terminés !",
+            "à relancer dans cette session" if redo_mode else "du parcours",
+        )
         return None, "", summary, True, info
 
     sel = info.get("selector")
+    is_redo_kind = kind in ("redo_button", "module_activity_redo")
     if sel:
         loc = _first_visible_locator(page, sel)
-        if loc is not None and _is_clickable_nav_button(loc):
+        if loc is not None and _is_clickable_nav_button(loc, allow_redo=is_redo_kind or redo_mode):
             extra = ""
-            if kind == "module_activity":
+            if kind in ("module_activity", "module_activity_redo"):
                 extra = f" [M{info.get('module_num')}, {info.get('pick_reason')}, cartes={info.get('found_cards')}, terminées={info.get('completed_cards')}]"
             logger.info(
                 "Tâche suivante dans l'ordre (%s%s) -> %r",
@@ -3153,7 +3312,6 @@ def _find_uncompleted_planning_target(
             info.get("module_num"),
             info.get("diag") or "-",
         )
-        # Repli LLM STRICTEMENT borné à la bande verticale de ce module (interdit de sauter vers M5/M17 !)
         if auto_mode and llm is not None:
             llm_sel = detect_next_action_button_with_llm(
                 page,
@@ -3164,7 +3322,7 @@ def _find_uncompleted_planning_target(
             )
             if llm_sel:
                 for loc in _all_visible_locators(page, llm_sel):
-                    if _is_clickable_nav_button(loc):
+                    if _is_clickable_nav_button(loc, allow_redo=redo_mode):
                         return loc, llm_sel, summary, True, info
         return None, "", summary, True, info
 
@@ -3212,21 +3370,30 @@ def _find_next_progression_button(
     auto_mode: bool = False,
     state: SessionState | None = None,
 ) -> tuple[Locator | None, str, str, dict[str, Any]]:
-    """Trouve le meilleur bouton/carte pour avancer vers la tâche suivante quel que soit l'environnement."""
+    """Trouve le meilleur bouton/carte pour avancer vers la tâche suivante (ou 'Relancer' si demandé / tout fini)."""
     on_result = is_result_screen_visible(page, selectors)
+    prefer_redo = bool(state is not None and state.redo_completed)
 
-    # 1. Sur tout environnement hors écran de résultat : priorise planning/modules + liens/boutons d'activités
+    # 1. Sur tout environnement hors écran de résultat :
+    #    - Si --redo / -Relancer est actif : cible immédiatement les exercices à relancer (jamais 2 fois le même !)
+    #    - Sinon : cherche d'abord les tâches non terminées, puis bascule automatiquement sur 'Relancer' s'il n'en reste plus
     if not on_result:
-        plan_loc, plan_sel, plan_sig, handled_planning, meta = _find_uncompleted_planning_target(
-            page, llm=llm, auto_mode=auto_mode, state=state, allow_generic_cards=False
-        )
-        if plan_loc is not None:
-            return plan_loc, plan_sel, plan_sig, meta
-        if handled_planning:
-            # Si tous les modules de ce parcours sont terminés, retourne au catalogue/hub pour continuer ailleurs
-            if meta.get("kind") == "all_done":
+        if prefer_redo:
+            redo_loc, redo_sel, redo_sig, handled_redo, redo_meta = _find_uncompleted_planning_target(
+                page, llm=llm, auto_mode=auto_mode, state=state, allow_generic_cards=False, redo_mode=True
+            )
+            if redo_loc is not None:
+                return redo_loc, redo_sel, redo_sig, redo_meta
+            if handled_redo and redo_meta.get("kind") == "all_done":
+                return None, "", redo_sig, redo_meta
+        else:
+            plan_loc, plan_sel, plan_sig, handled_planning, meta = _find_uncompleted_planning_target(
+                page, llm=llm, auto_mode=auto_mode, state=state, allow_generic_cards=False, redo_mode=False
+            )
+            if plan_loc is not None:
+                return plan_loc, plan_sel, plan_sig, meta
+            if handled_planning and meta.get("kind") != "all_done":
                 return None, "", plan_sig, meta
-            return None, "", plan_sig, meta
 
     # 2. Boutons explicites de suite ('Activité suivante', 'Exercice suivant', 'Suivant', 'Continuer', 'Démarrer', ...)
     candidates: list[str] = []
@@ -3240,13 +3407,28 @@ def _find_next_progression_button(
             if _is_clickable_nav_button(loc):
                 return loc, sel, "", {"kind": "next_button"}
 
-    # 3. Hors écran de résultat : scan universel des cartes de tâches cliquables dans <main> (catalogues, examens, autre LMS)
+    # 3. Hors écran de résultat : scan universel des cartes cliquables + repli automatique sur les boutons 'Relancer'
     if not on_result:
+        if not prefer_redo:
+            # Repli automatique : si aucun exercice neuf n'est trouvé sur la page, relance le 1er exercice non encore refait !
+            redo_loc, redo_sel, redo_sig, _, redo_meta = _find_uncompleted_planning_target(
+                page, llm=llm, auto_mode=auto_mode, state=state, allow_generic_cards=False, redo_mode=True
+            )
+            if redo_loc is not None:
+                return redo_loc, redo_sel, redo_sig, redo_meta
+
         gen_loc, gen_sel, gen_sig, _, gen_meta = _find_uncompleted_planning_target(
-            page, llm=llm, auto_mode=auto_mode, state=state, allow_generic_cards=True
+            page, llm=llm, auto_mode=auto_mode, state=state, allow_generic_cards=True, redo_mode=prefer_redo
         )
         if gen_loc is not None:
             return gen_loc, gen_sel, gen_sig, gen_meta
+
+        if not prefer_redo:
+            gen_redo_loc, gen_redo_sel, gen_redo_sig, _, gen_redo_meta = _find_uncompleted_planning_target(
+                page, llm=llm, auto_mode=auto_mode, state=state, allow_generic_cards=True, redo_mode=True
+            )
+            if gen_redo_loc is not None:
+                return gen_redo_loc, gen_redo_sel, gen_redo_sig, gen_redo_meta
 
     # 4. Repli LLM [AUTO-NAV] universel dans <main>
     if auto_mode and llm is not None:
@@ -3555,6 +3737,10 @@ def advance_to_next_form(
                 continue
             return False
 
+        if meta.get("kind") in ("redo_button", "module_activity_redo"):
+            paced_sleep(page, 0.8, keepalive_sec, state, max_session_sec)
+            _confirm_redo_modal_if_present(page)
+
         paced_sleep(page, random.uniform(2.0, 3.5), keepalive_sec, state, max_session_sec)
 
         # Après clic, re-vérifie immédiatement si le QCM suivant ou une fiche est chargé(e)
@@ -3844,6 +4030,9 @@ def run_single_form(
                             except Exception as exc2:
                                 logger.debug("Clic intro ignoré : %s", exc2)
                                 continue
+                        if intro_meta.get("kind") in ("redo_button", "module_activity_redo"):
+                            paced_sleep(page, 0.8, keepalive_sec, state, max_session_sec)
+                            _confirm_redo_modal_if_present(page)
                         paced_sleep(page, random.uniform(2.0, 3.5), keepalive_sec, state, max_session_sec)
                         idle_since = None
                         continue
@@ -3885,14 +4074,18 @@ def run_single_form(
             if used_adaptive and chosen_allotted is not None:
                 target_form_sec = new_target
                 live_deadline_mono = (form_start + chosen_allotted) if (is_live_timer and page_allotted is not None) else None
+                # Sur un examen long (ex. 40 min / 100-200 questions), répartit le pacing sur toute la durée au lieu de tout brûler sur les 6 premières questions
+                if target_form_sec > 300:
+                    estimated_steps = max(estimated_steps, int(target_form_sec / 18))
                 src_desc = f"page {raw_timer_lbl!r}" if page_allotted is not None else "carte/intro"
                 logger.info(
-                    "Pacing adaptatif activé : temps imparti = %.0fs (%.1f min, source=%s, chrono=%s) -> durée cible = %.1fs%s.",
+                    "Pacing adaptatif activé : temps imparti = %.0fs (%.1f min, source=%s, chrono=%s) -> durée cible = %.1fs (étapes est.=%d)%s.",
                     chosen_allotted,
                     chosen_allotted / 60.0,
                     src_desc,
                     "oui" if live_deadline_mono is not None else "non",
                     target_form_sec,
+                    estimated_steps,
                     f" (cap sécurité={safe_cap:.0f}s)" if safe_cap is not None else "",
                 )
             else:
@@ -3911,6 +4104,11 @@ def run_single_form(
             selectors.get("question_text"),
             selectors.get("options"),
         )
+
+        # Nettoie automatiquement une ancienne fiche qui contiendrait des consignes d'examen (jamais pertinent pour répondre)
+        if state.lesson_context and (_EXAM_GUIDELINES_RE.search(state.lesson_context) or _is_exam_guidelines_page(page)):
+            logger.info("Contexte de fiche ignoré/nettoyé en mode examen (évite de polluer les réponses).")
+            reset_lesson_context(state, lesson_file=lesson_file)
 
         # Injecte la fiche de vocabulaire/leçon mémorisée en tête de contexte si disponible
         if state.lesson_context:
@@ -3973,7 +4171,7 @@ def run_single_form(
             remaining_est_steps = max(remaining_blocks_on_page, estimated_steps - step_index + 1)
             base_step_wait = remaining_form / remaining_est_steps
             step_wait = max(1.0, base_step_wait * random.uniform(0.75, 1.25))
-            step_wait = min(step_wait, remaining_form)
+            step_wait = min(step_wait, remaining_form, 40.0)
 
             try:
                 if block.kind == "fill_blank":
@@ -4274,7 +4472,7 @@ def run_single_form(
         if next_btn is not None:
             prev_sig = _page_blocks_signature(blocks)
             if audio_sniffer is not None:
-                audio_sniffer.clear()
+                audio_sniffer.clear(page)
             next_btn.scroll_into_view_if_needed()
             next_btn.click()
             wait_for_next_page_dom_ready(page, selectors, prev_sig, timeout_sec=8.0)
@@ -4295,6 +4493,8 @@ def run_single_form(
                 return False
 
             pre_submit_url = (page.url or "").split("#")[0]
+            if audio_sniffer is not None:
+                audio_sniffer.clear(page)
             submit_btn.scroll_into_view_if_needed()
             submit_btn.click()
 
@@ -4574,6 +4774,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Désactive l'adaptation automatique du pacing au temps imparti affiché sur la page.",
     )
     parser.add_argument(
+        "--redo",
+        "--relancer",
+        dest="redo",
+        action="store_true",
+        help="Refait aussi les exercices déjà terminés (via 'Relancer' / 'Refaire') dans l'ordre sans jamais boucler sur le même.",
+    )
+    parser.add_argument(
         "--max-session-min",
         type=float,
         default=None,
@@ -4723,8 +4930,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 0
 
-            # Garde document.visibilityState à 'visible' et prépare le fallback audio->texte local (Whisper CPU)
+            # Garde document.visibilityState à 'visible' et installe les hooks audio JS/WebAudio (mode examen)
             install_visibility_keep_visible(context, page)
+            install_audio_hooks(context, page)
 
             audio_cfg = config.get("audio") or {}
             audio_transcriber = LocalAudioTranscriber(
@@ -4846,7 +5054,10 @@ def main(argv: list[str] | None = None) -> int:
                 lesson_context=initial_lesson,
                 planning_url=str(progress_data.get("last_planning_url") or ""),
                 last_hub_url=str(progress_data.get("last_hub_url") or progress_data.get("last_planning_url") or ""),
+                redo_completed=bool(args.redo),
             )
+            if state.redo_completed:
+                logger.info("Mode Relancer (--redo) activé : les exercices déjà faits seront refaits dans l'ordre (1 fois chacun max).")
             _remember_planning_url(page, state)
 
             active_profile, active_pacing = resolve_pacing_profile(config, args.profile)
@@ -4916,7 +5127,7 @@ def main(argv: list[str] | None = None) -> int:
                             state.completed_task_keys.add(state.current_task_key)
                             state.current_task_key = ""
                         state.next_activity_allotted_sec = None
-                        audio_sniffer.clear()
+                        audio_sniffer.clear(page)
                         # Réinitialise le contexte de fiche une fois l'exercice validé pour ne pas polluer le suivant
                         reset_lesson_context(state, lesson_file=args.lesson_file)
                         logger.info(

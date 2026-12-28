@@ -26,6 +26,117 @@ logger = logging.getLogger("qcm_runner.audio")
 
 _AUDIO_EXT_RE = re.compile(r"\.(?:mp3|wav|m4a|ogg|oga|opus|aac|flac|webm)(?:$|[?#])", re.IGNORECASE)
 _AUDIO_MIME_RE = re.compile(r"^audio/|^application/ogg", re.IGNORECASE)
+_AUDIO_URL_HINT_RE = re.compile(r"(?:audio|sound|voice|listen|speech|track|media|mp3|ogg|wav|m4a)", re.IGNORECASE)
+
+AUDIO_HOOK_INIT_SCRIPT = """
+() => {
+  if (window.__qcmAudioHooked) return;
+  window.__qcmAudioHooked = true;
+  window.__qcmAudioUrls = [];
+  window.__qcmDecodedAudioB64 = [];
+
+  const recordUrl = (u) => {
+    if (!u || typeof u !== 'string') return;
+    const t = u.trim();
+    if (!t || t.startsWith('data:audio/wav;base64,UklGRiQ')) return;
+    let resolved = t;
+    if (!t.startsWith('blob:') && !t.startsWith('data:')) {
+      try { resolved = new URL(t, window.location.href).href; } catch (e) {}
+    }
+    if (!window.__qcmAudioUrls.includes(resolved)) {
+      window.__qcmAudioUrls.push(resolved);
+      if (window.__qcmAudioUrls.length > 16) window.__qcmAudioUrls.shift();
+    }
+  };
+
+  try {
+    const OrigAudio = window.Audio;
+    if (OrigAudio) {
+      window.Audio = function(src) {
+        const inst = src !== undefined ? new OrigAudio(src) : new OrigAudio();
+        try { inst.muted = true; inst.volume = 0; } catch (e) {}
+        if (src) recordUrl(src);
+        return inst;
+      };
+      window.Audio.prototype = OrigAudio.prototype;
+    }
+  } catch (e) {}
+
+  try {
+    const origPlay = HTMLMediaElement.prototype.play;
+    if (origPlay) {
+      HTMLMediaElement.prototype.play = function() {
+        try { this.muted = true; this.volume = 0; } catch (e) {}
+        recordUrl(this.currentSrc || this.src);
+        return origPlay.apply(this, arguments);
+      };
+    }
+  } catch (e) {}
+
+  try {
+    const origSrcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+    if (origSrcDesc && origSrcDesc.set) {
+      Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+        configurable: true,
+        get: origSrcDesc.get,
+        set: function(v) {
+          recordUrl(v);
+          try { this.muted = true; this.volume = 0; } catch (e) {}
+          return origSrcDesc.set.call(this, v);
+        }
+      });
+    }
+  } catch (e) {}
+
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC && AC.prototype && AC.prototype.decodeAudioData) {
+      const origDecode = AC.prototype.decodeAudioData;
+      AC.prototype.decodeAudioData = function(arrayBuffer) {
+        try {
+          if (arrayBuffer && arrayBuffer.byteLength >= 2048 && arrayBuffer.byteLength <= 15 * 1024 * 1024) {
+            const bytes = new Uint8Array(arrayBuffer.slice(0));
+            const chunkSize = 0x8000;
+            let bin = '';
+            for (let i = 0; i < bytes.length; i += chunkSize) {
+              bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+            }
+            window.__qcmDecodedAudioB64.push(btoa(bin));
+            if (window.__qcmDecodedAudioB64.length > 4) window.__qcmDecodedAudioB64.shift();
+          }
+        } catch (e) {}
+        return origDecode.apply(this, arguments);
+      };
+    }
+  } catch (e) {}
+}
+"""
+
+
+def _looks_like_audio_magic(body: bytes) -> bool:
+    if len(body) < 12:
+        return False
+    head = body[:12]
+    if head.startswith((b"ID3", b"OggS", b"fLaC", b"RIFF")):
+        return True
+    if head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:  # MP3 / AAC frame sync
+        return True
+    if b"ftyp" in head[4:12]:  # MP4 / M4A audio container
+        return True
+    return False
+
+
+def install_audio_hooks(context: Any, page: Page) -> None:
+    """Injecte les hooks window.Audio / HTMLMediaElement / AudioContext pour capter et couper le son en mode examen."""
+    iife = f"({AUDIO_HOOK_INIT_SCRIPT.strip()})();"
+    try:
+        context.add_init_script(iife)
+    except Exception:
+        pass
+    try:
+        page.evaluate(AUDIO_HOOK_INIT_SCRIPT)
+    except Exception:
+        pass
 
 _DEFAULT_WHISPER_CLI_CANDIDATES = (
     Path.home() / "AppData" / "Local" / "Programs" / "whisper.cpp" / "whisper-cli.exe",
@@ -54,27 +165,35 @@ _EXTRACT_AUDIO_URLS_JS = """
   const nodes = Array.from(document.querySelectorAll(audioSel || 'audio'));
   const urls = [];
   const seen = new Set();
+  const pushUrl = (raw) => {
+    if (!raw || typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('data:audio/wav;base64,UklGRiQ')) return;
+    let resolved = trimmed;
+    if (!trimmed.startsWith('blob:') && !trimmed.startsWith('data:')) {
+      try { resolved = new URL(trimmed, window.location.href).href; } catch (e) {}
+    }
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      urls.push(resolved);
+    }
+  };
   for (const el of nodes) {
     const candidates = [
       el.currentSrc,
       el.getAttribute('src'),
       ...Array.from(el.querySelectorAll('source')).map(s => s.getAttribute('src') || s.src),
     ];
-    for (const raw of candidates) {
-      if (!raw || typeof raw !== 'string') continue;
-      const trimmed = raw.trim();
-      if (!trimmed || trimmed.startsWith('data:audio/wav;base64,UklGRiQ')) continue;
-      let resolved = trimmed;
-      if (!trimmed.startsWith('blob:') && !trimmed.startsWith('data:')) {
-        try { resolved = new URL(trimmed, window.location.href).href; } catch (e) {}
-      }
-      if (!seen.has(resolved)) {
-        seen.add(resolved);
-        urls.push(resolved);
-      }
-    }
+    for (const raw of candidates) pushUrl(raw);
   }
-  return { count: nodes.length, urls };
+  if (Array.isArray(window.__qcmAudioUrls)) {
+    for (const u of window.__qcmAudioUrls) pushUrl(u);
+  }
+  const decodedB64 = Array.isArray(window.__qcmDecodedAudioB64) ? window.__qcmDecodedAudioB64.slice(-3) : [];
+  const hasPlayUi = Boolean(
+    document.querySelector("button[aria-label*='play' i], button[aria-label*='lire' i], button[aria-label*='écouter' i], [data-testid*='audio'], [data-testid*='play'], [class*='audio-player']")
+  );
+  return { count: nodes.length, urls, decodedB64, hasPlayUi };
 }
 """
 
@@ -173,8 +292,13 @@ class AudioNetworkSniffer:
         page.on("response", self._on_response)
         self._attached = True
 
-    def clear(self) -> None:
+    def clear(self, page: Page | None = None) -> None:
         self._cache.clear()
+        if page is not None:
+            try:
+                page.evaluate("() => { window.__qcmAudioUrls = []; window.__qcmDecodedAudioB64 = []; }")
+            except Exception:
+                pass
 
     def _on_response(self, response: Response) -> None:
         try:
@@ -182,16 +306,20 @@ class AudioNetworkSniffer:
                 return
             url = response.url or ""
             ctype = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
-            if not (_AUDIO_MIME_RE.match(ctype) or _AUDIO_EXT_RE.search(url)):
+            is_audio_header = bool(_AUDIO_MIME_RE.match(ctype) or _AUDIO_EXT_RE.search(url))
+            is_possible_binary = (ctype in ("application/octet-stream", "binary/octet-stream", "") and bool(_AUDIO_URL_HINT_RE.search(url)))
+            if not (is_audio_header or is_possible_binary):
                 return
             body = response.body()
             if not body or len(body) < 2048 or len(body) > self._max_bytes:
+                return
+            if not is_audio_header and not _looks_like_audio_magic(body):
                 return
             self._cache[url] = (body, ctype or "audio/mpeg")
             self._cache.move_to_end(url)
             while len(self._cache) > self._max_items:
                 self._cache.popitem(last=False)
-            logger.debug("Audio réseau capturé (%d octets, %s) : %s", len(body), ctype, url[:90])
+            logger.info("[AUDIO-SNIFF] Flux audio réseau capturé (%d octets, %s) : %s", len(body), ctype or "binary", url[:90])
         except Exception:
             pass
 
@@ -442,15 +570,26 @@ class LocalAudioTranscriber:
 
         audio_count = int(info.get("count") or 0)
         urls: list[str] = list(info.get("urls") or [])
+        decoded_b64: list[str] = list(info.get("decodedB64") or [])
+        has_play_ui = bool(info.get("hasPlayUi"))
 
-        # Si un lecteur <audio> existe mais charge son fichier uniquement au clic sur Play (lazy-load)
-        if audio_count > 0 and not urls and (sniffer is None or not sniffer.latest_all()):
+        # Si aucun flux encore reçu mais un lecteur/bouton Play existe (mode examen JS Audio / lazy-load),
+        # laisse 1.2s au chargement auto ou clique brièvement sur Play (en sourdine)
+        if not urls and not decoded_b64 and (sniffer is None or not sniffer.latest_all()) and (audio_count > 0 or has_play_ui):
+            try:
+                page.wait_for_timeout(1000)
+                info = page.evaluate(_EXTRACT_AUDIO_URLS_JS, audio_sel) or {}
+                urls = list(info.get("urls") or [])
+                decoded_b64 = list(info.get("decodedB64") or [])
+            except Exception:
+                pass
+
+        if not urls and not decoded_b64 and (sniffer is None or not sniffer.latest_all()) and (audio_count > 0 or has_play_ui):
             play_sel = selectors.get("audio_play_button") or (
                 "button[aria-label*='play' i], button[aria-label*='lire' i], "
                 "button[aria-label*='écouter' i], [data-testid*='play']"
             )
             try:
-                # Garantit la sourdine avant de déclencher le chargement réseau
                 page.evaluate(
                     "(sel) => document.querySelectorAll(sel).forEach(a => { a.muted = true; a.volume = 0; })",
                     audio_sel,
@@ -466,25 +605,46 @@ class LocalAudioTranscriber:
                     )
                     info = page.evaluate(_EXTRACT_AUDIO_URLS_JS, audio_sel) or {}
                     urls = list(info.get("urls") or [])
+                    decoded_b64 = list(info.get("decodedB64") or [])
             except Exception:
                 pass
 
         audio_blobs: list[tuple[str, bytes, str]] = []
+        seen_hashes: set[str] = set()
+
+        def _add_blob(src_u: str, data: bytes, mime: str) -> None:
+            if not data or len(data) < 1024:
+                return
+            h = hashlib.sha256(data).hexdigest()
+            if h not in seen_hashes:
+                seen_hashes.add(h)
+                audio_blobs.append((src_u, data, mime))
+
         for u in urls[:6]:
             dl = self._download_audio_url(page, u, sniffer=sniffer)
             if dl is not None:
-                audio_blobs.append((u, dl[0], dl[1]))
+                _add_blob(u, dl[0], dl[1])
 
-        # Si aucune URL DOM n'a abouti mais que le sniffer réseau a capté l'audio de la page
-        if not audio_blobs and audio_count > 0 and sniffer is not None:
+        # Flux capturés par le sniffer réseau (FONCTIONNE MÊME SANS BALISE <audio> DOM, ex. new Audio() / Howler / Web Audio !)
+        if not audio_blobs and sniffer is not None:
             for u, b, m in sniffer.latest_all()[-3:]:
-                audio_blobs.append((u, b, m))
+                _add_blob(u, b, m)
+
+        # Flux capturés directement via AudioContext.decodeAudioData()
+        if not audio_blobs and decoded_b64:
+            for idx_d, b64_s in enumerate(decoded_b64, start=1):
+                try:
+                    raw = base64.b64decode(b64_s)
+                    _add_blob(f"webaudio://buffer-{idx_d}.mp3", raw, "audio/mpeg")
+                except Exception:
+                    continue
 
         if not audio_blobs:
-            if audio_count > 0:
+            if audio_count > 0 or has_play_ui:
                 logger.warning(
-                    "[AUDIO->TEXT] %d balise(s) <audio> détectée(s), mais aucun flux audio exploitable n'a pu être récupéré.",
+                    "[AUDIO->TEXT] Lecteur audio détecté (tags=%d, play_ui=%s), mais aucun flux audio exploitable n'a été capté.",
                     audio_count,
+                    has_play_ui,
                 )
             return ""
 
