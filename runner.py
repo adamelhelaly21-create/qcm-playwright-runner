@@ -969,6 +969,30 @@ def extract_transcript_text(
     return text
 
 
+_SPOKEN_NUM_WORDS: dict[str, int] = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17,
+    "eighteen": 18, "nineteen": 19, "twenty": 20, "twenty-one": 21, "twenty one": 21, "twenty-two": 22, "twenty two": 22,
+    "twenty-three": 23, "twenty three": 23, "twenty-four": 24, "twenty four": 24, "twenty-five": 25, "twenty five": 25,
+    "twenty-six": 26, "twenty six": 26, "twenty-seven": 27, "twenty seven": 27, "twenty-eight": 28, "twenty eight": 28,
+    "twenty-nine": 29, "twenty nine": 29, "thirty": 30, "thirty-one": 31, "thirty one": 31,
+}
+_RE_SPOKEN_HEADER = re.compile(
+    r"\b(Number|Question|Photo|Image|Picture)\s+("
+    + "|".join(sorted(_SPOKEN_NUM_WORDS.keys(), key=len, reverse=True))
+    + r")\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_spoken_question_numbers(text: str) -> str:
+    """Convertit 'Number three.' / 'Question two.' (sortie Whisper) en 'Number 3.' / 'Question 2.'."""
+    return _RE_SPOKEN_HEADER.sub(
+        lambda m: f"{m.group(1)} {_SPOKEN_NUM_WORDS[m.group(2).lower()]}",
+        text,
+    )
+
+
 def parse_modal_transcript(
     transcript_text: str,
 ) -> tuple[str, dict[int, dict[str, Any]]]:
@@ -980,7 +1004,8 @@ def parse_modal_transcript(
     if not transcript_text or not transcript_text.strip():
         return "", {}
 
-    raw_lines = [ln.strip() for ln in transcript_text.replace("\r\n", "\n").splitlines()]
+    normalized_text = _normalize_spoken_question_numbers(transcript_text.replace("\r\n", "\n"))
+    raw_lines = [ln.strip() for ln in normalized_text.splitlines()]
     lines: list[str] = []
     for raw_ln in raw_lines:
         if not raw_ln:

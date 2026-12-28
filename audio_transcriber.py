@@ -20,6 +20,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
+import httpx
 from playwright.sync_api import Page, Response
 
 logger = logging.getLogger("qcm_runner.audio")
@@ -161,8 +162,10 @@ _PREFERRED_MODEL_NAMES = (
 )
 
 _EXTRACT_AUDIO_URLS_JS = """
-(audioSel) => {
-  const nodes = Array.from(document.querySelectorAll(audioSel || 'audio'));
+(opts) => {
+  const audioSel = (opts && opts.audioSel) || 'audio';
+  const seenPerfUrls = new Set(Array.isArray(opts && opts.seenPerfUrls) ? opts.seenPerfUrls : []);
+  const nodes = Array.from(document.querySelectorAll(audioSel));
   const urls = [];
   const seen = new Set();
   const pushUrl = (raw) => {
@@ -189,35 +192,55 @@ _EXTRACT_AUDIO_URLS_JS = """
   if (Array.isArray(window.__qcmAudioUrls)) {
     for (const u of window.__qcmAudioUrls) pushUrl(u);
   }
+  // Resource Timing API : capte TOUTES les URLs .mp3/.wav/.m4a/.ogg chargées par la page, MÊME depuis le cache disque ou en 206 Partial Content !
+  const audioExtRe = /\\.(?:mp3|wav|m4a|ogg|oga|opus|aac|flac)(?:$|[?#])/i;
+  const perfAudioUrls = [];
+  try {
+    const entries = performance.getEntriesByType('resource') || [];
+    for (const ent of entries) {
+      const name = ent && ent.name ? String(ent.name) : '';
+      if (name && audioExtRe.test(name)) {
+        perfAudioUrls.push(name);
+      }
+    }
+  } catch (e) {}
+  // Prend les URLs audio récentes non encore consommées par une page précédente (ou la toute dernière si une seule)
+  const freshPerf = perfAudioUrls.filter(u => !seenPerfUrls.has(u));
+  for (const u of freshPerf.slice(-3)) pushUrl(u);
+
   const decodedB64 = Array.isArray(window.__qcmDecodedAudioB64) ? window.__qcmDecodedAudioB64.slice(-3) : [];
   const hasPlayUi = Boolean(
-    document.querySelector("button[aria-label*='play' i], button[aria-label*='lire' i], button[aria-label*='écouter' i], [data-testid*='audio'], [data-testid*='play'], [class*='audio-player']")
+    document.querySelector("button[aria-label*='play' i], button[aria-label*='lire' i], button[aria-label*='écouter' i], button[aria-label*='pause' i], [data-testid*='audio'], [data-testid*='play'], [class*='audio-player']")
   );
-  return { count: nodes.length, urls, decodedB64, hasPlayUi };
+  return { count: nodes.length, urls, decodedB64, hasPlayUi, allPerfAudioUrls: perfAudioUrls };
 }
 """
 
 _FETCH_IN_PAGE_B64_JS = """
 async (url) => {
-  try {
-    const resp = await fetch(url, { credentials: 'include' });
-    if (!resp.ok) return null;
-    const buf = await resp.arrayBuffer();
-    if (!buf || buf.byteLength < 1024) return null;
-    const bytes = new Uint8Array(buf);
-    const chunkSize = 0x8000;
-    let binary = '';
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  const tryFetch = async (creds) => {
+    try {
+      const resp = await fetch(url, { credentials: creds });
+      if (!resp.ok) return null;
+      const buf = await resp.arrayBuffer();
+      if (!buf || buf.byteLength < 1024) return null;
+      const bytes = new Uint8Array(buf);
+      const chunkSize = 0x8000;
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+      }
+      return {
+        b64: btoa(binary),
+        mime: resp.headers.get('content-type') || '',
+        size: bytes.length,
+      };
+    } catch (e) {
+      return null;
     }
-    return {
-      b64: btoa(binary),
-      mime: resp.headers.get('content-type') || '',
-      size: bytes.length,
-    };
-  } catch (e) {
-    return null;
-  }
+  };
+  // Essaie d'abord 'omit' (compatible CDN avec Access-Control-Allow-Origin: *), puis 'include' (cookies de session)
+  return (await tryFetch('omit')) || (await tryFetch('include'));
 }
 """
 
@@ -375,6 +398,7 @@ class LocalAudioTranscriber:
         self.whisper_model = find_whisper_model(whisper_model_path, cli_path=self.whisper_cli)
         self.ffmpeg = find_ffmpeg(ffmpeg_path)
         self._text_cache: dict[str, str] = {}
+        self._consumed_perf_urls: set[str] = set()
 
     @property
     def is_available(self) -> bool:
@@ -460,6 +484,8 @@ class LocalAudioTranscriber:
                 "-nt",
                 "-np",
                 "-sns",
+                "--prompt",
+                "TOEIC Listening test. Number 1. A. B. C. D. Number 2. A. B. C. D. Number 3. A. B. C. D.",
                 "-otxt",
                 "-of",
                 str(out_prefix),
@@ -541,7 +567,11 @@ class LocalAudioTranscriber:
         # 2. Fallback Playwright APIRequestContext (contourne CORS sur CDN externes avec les cookies du navigateur)
         if url.startswith(("http://", "https://")):
             try:
-                api_resp = page.request.get(url, timeout=20000)
+                api_resp = page.request.get(
+                    url,
+                    headers={"Referer": page.url or ""},
+                    timeout=20000,
+                )
                 if api_resp.ok:
                     raw = api_resp.body()
                     if raw and len(raw) >= 1024:
@@ -549,6 +579,15 @@ class LocalAudioTranscriber:
                         return raw, mime
             except Exception as exc:
                 logger.debug("[AUDIO->TEXT] Téléchargement Playwright échoué (%s) : %s", url[:80], exc)
+
+            # 3. Fallback httpx direct (0 restriction CORS, fonctionne sur CDN publics/signés)
+            try:
+                with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+                    hresp = client.get(url, headers={"Referer": page.url or ""})
+                    if 200 <= hresp.status_code < 300 and len(hresp.content) >= 1024:
+                        return hresp.content, hresp.headers.get("content-type", "")
+            except Exception as exc:
+                logger.debug("[AUDIO->TEXT] Téléchargement httpx échoué (%s) : %s", url[:80], exc)
 
         return None
 
@@ -558,16 +597,23 @@ class LocalAudioTranscriber:
         selectors: dict[str, Any],
         sniffer: AudioNetworkSniffer | None = None,
     ) -> str:
-        """Extrait et transcrit les pistes <audio> visibles/présentes sur la page quand il n'y a pas de transcript."""
+        """Extrait et transcrit les pistes audio (DOM, JS new Audio, Resource Timing, Sniffer, WebAudio)."""
         if not self.is_available:
             return ""
 
         audio_sel = selectors.get("audio_tag") or "audio"
-        try:
-            info = page.evaluate(_EXTRACT_AUDIO_URLS_JS, audio_sel) or {}
-        except Exception:
-            info = {}
 
+        def _query_audio() -> dict[str, Any]:
+            try:
+                res = page.evaluate(
+                    _EXTRACT_AUDIO_URLS_JS,
+                    {"audioSel": audio_sel, "seenPerfUrls": sorted(self._consumed_perf_urls)},
+                )
+                return res if isinstance(res, dict) else {}
+            except Exception:
+                return {}
+
+        info = _query_audio()
         audio_count = int(info.get("count") or 0)
         urls: list[str] = list(info.get("urls") or [])
         decoded_b64: list[str] = list(info.get("decodedB64") or [])
@@ -577,8 +623,8 @@ class LocalAudioTranscriber:
         # laisse 1.2s au chargement auto ou clique brièvement sur Play (en sourdine)
         if not urls and not decoded_b64 and (sniffer is None or not sniffer.latest_all()) and (audio_count > 0 or has_play_ui):
             try:
-                page.wait_for_timeout(1000)
-                info = page.evaluate(_EXTRACT_AUDIO_URLS_JS, audio_sel) or {}
+                page.wait_for_timeout(1200)
+                info = _query_audio()
                 urls = list(info.get("urls") or [])
                 decoded_b64 = list(info.get("decodedB64") or [])
             except Exception:
@@ -587,7 +633,8 @@ class LocalAudioTranscriber:
         if not urls and not decoded_b64 and (sniffer is None or not sniffer.latest_all()) and (audio_count > 0 or has_play_ui):
             play_sel = selectors.get("audio_play_button") or (
                 "button[aria-label*='play' i], button[aria-label*='lire' i], "
-                "button[aria-label*='écouter' i], [data-testid*='play']"
+                "button[aria-label*='écouter' i], [data-testid*='play'], "
+                "[data-testid*='audio'] button, [class*='audio'] button"
             )
             try:
                 page.evaluate(
@@ -598,12 +645,12 @@ class LocalAudioTranscriber:
                 if loc.count() > 0 and loc.is_visible():
                     logger.info("[AUDIO->TEXT] Audio lazy-loaded : clic bref sur Play (en sourdine) pour capter le flux...")
                     loc.click(timeout=2000)
-                    page.wait_for_timeout(1500)
+                    page.wait_for_timeout(1800)
                     page.evaluate(
                         "(sel) => document.querySelectorAll(sel).forEach(a => { try { a.pause(); } catch(e){} })",
                         audio_sel,
                     )
-                    info = page.evaluate(_EXTRACT_AUDIO_URLS_JS, audio_sel) or {}
+                    info = _query_audio()
                     urls = list(info.get("urls") or [])
                     decoded_b64 = list(info.get("decodedB64") or [])
             except Exception:
@@ -624,11 +671,23 @@ class LocalAudioTranscriber:
             dl = self._download_audio_url(page, u, sniffer=sniffer)
             if dl is not None:
                 _add_blob(u, dl[0], dl[1])
+                self._consumed_perf_urls.add(u)
 
         # Flux capturés par le sniffer réseau (FONCTIONNE MÊME SANS BALISE <audio> DOM, ex. new Audio() / Howler / Web Audio !)
         if not audio_blobs and sniffer is not None:
             for u, b, m in sniffer.latest_all()[-3:]:
                 _add_blob(u, b, m)
+                self._consumed_perf_urls.add(u)
+
+        # Dernier recours : si le fichier audio de cette page était déjà dans Resource Timing (même URL réutilisée)
+        if not audio_blobs:
+            all_perf: list[str] = list(info.get("allPerfAudioUrls") or [])
+            if all_perf:
+                last_u = all_perf[-1]
+                dl = self._download_audio_url(page, last_u, sniffer=sniffer)
+                if dl is not None:
+                    _add_blob(last_u, dl[0], dl[1])
+                    self._consumed_perf_urls.add(last_u)
 
         # Flux capturés directement via AudioContext.decodeAudioData()
         if not audio_blobs and decoded_b64:
@@ -642,9 +701,11 @@ class LocalAudioTranscriber:
         if not audio_blobs:
             if audio_count > 0 or has_play_ui:
                 logger.warning(
-                    "[AUDIO->TEXT] Lecteur audio détecté (tags=%d, play_ui=%s), mais aucun flux audio exploitable n'a été capté.",
+                    "[AUDIO->TEXT] Lecteur audio détecté (tags=%d, play_ui=%s, urls=%d, perf=%d), mais aucun flux audio exploitable n'a été capté.",
                     audio_count,
                     has_play_ui,
+                    len(urls),
+                    len(info.get("allPerfAudioUrls") or []),
                 )
             return ""
 
