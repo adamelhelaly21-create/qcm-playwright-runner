@@ -596,7 +596,7 @@ def compute_adaptive_target_sec(
     min_ratio = max(0.1, min(0.9, float(adaptive.get("min_ratio", 0.45))))
     max_ratio = max(min_ratio, min(0.95, float(adaptive.get("max_ratio", 0.75))))
     min_sec = max(10.0, float(adaptive.get("min_sec", 45)))
-    max_sec = max(min_sec, float(adaptive.get("max_sec", 900)))
+    max_sec = max(min_sec, float(adaptive.get("max_sec", 5400)))
     safety_margin = max(5.0, float(adaptive.get("safety_margin_sec", 20)))
 
     # Si un chrono tourne en direct, ne JAMAIS dépasser (allotted_sec - safety_margin) pour éviter tout timeout
@@ -611,6 +611,57 @@ def compute_adaptive_target_sec(
 
     target = random.uniform(lo, hi)
     return target, True, (safe_cap if is_live_countdown else None)
+
+
+_DETECT_QUESTION_PROGRESS_JS = """
+() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 8 && r.height > 8;
+  };
+  const roots = Array.from(document.querySelectorAll("header, [class*='sticky'], [id='question-header'], [data-testid*='progress' i], main > div:first-child"));
+  const seen = new Set();
+  let best = null;
+  for (const hr of roots) {
+    if (!isVisible(hr)) continue;
+    for (const el of Array.from(hr.querySelectorAll("span, div, p, strong, small"))) {
+      if (seen.has(el) || el.children.length > 2 || !isVisible(el)) continue;
+      seen.add(el);
+      const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (!t || t.length > 40) continue;
+      if (/activit|module|section|sur\\s+2|:\\d{2}|\\d{4}/i.test(t)) continue;
+      const m = t.match(/^(?:question\\s*)?(\\d{1,3})\\s*\\/\\s*(\\d{1,3})$/i);
+      if (!m) continue;
+      const cur = parseInt(m[1], 10);
+      const tot = parseInt(m[2], 10);
+      if (tot >= 2 && tot <= 250 && cur >= 0 && cur <= tot) {
+        if (!best || tot > best.total) {
+          best = { current: cur, total: tot };
+        }
+      }
+    }
+  }
+  return best;
+}
+"""
+
+
+def detect_question_progress(page: Page) -> tuple[int | None, int | None]:
+    """Lit la progression exacte affichée en en-tête (ex. '14 / 100' ou '1 / 200') pour répartir le pacing."""
+    try:
+        info = page.evaluate(_DETECT_QUESTION_PROGRESS_JS)
+    except Exception:
+        return None, None
+    if not isinstance(info, dict):
+        return None, None
+    cur = info.get("current")
+    tot = info.get("total")
+    if isinstance(cur, int) and isinstance(tot, int) and tot >= 2:
+        return cur, tot
+    return None, None
 
 
 def _remember_planning_url(page: Page, state: SessionState) -> None:
@@ -3854,6 +3905,7 @@ def run_single_form(
 
     form_start = time.monotonic()
     step_index = 0
+    section_step_index = 0
     remap_attempts_on_step = 0
     unanswered_retry_passes = 0
     consecutive_llm_errors = 0
@@ -4083,10 +4135,30 @@ def run_single_form(
                     return True
                 continue
 
-        if step_index == 0:
-            # Démarre le chrono dès l'affichage des vraies questions et adapte le pacing au temps imparti s'il est détecté
-            form_start = time.monotonic()
+        # Calibre (ou recalibre si une nouvelle section chronométrée démarre, ex. Listening 45m -> Reading 75m)
+        need_calibrate = (step_index == 0)
+        page_allotted: float | None = None
+        is_live_timer = False
+        raw_timer_lbl = ""
+        if need_calibrate:
             page_allotted, is_live_timer, raw_timer_lbl = detect_page_allotted_time(page)
+        elif live_deadline_mono is not None and bool(adaptive_cfg.get("enabled", True)):
+            page_allotted, is_live_timer, raw_timer_lbl = detect_page_allotted_time(page)
+            if page_allotted is not None and is_live_timer:
+                expected_left = max(0.0, live_deadline_mono - time.monotonic())
+                # Si le chrono remonte nettement (+3 min), une nouvelle section d'examen vient de commencer !
+                if (page_allotted - expected_left) > 180.0:
+                    need_calibrate = True
+                    logger.info(
+                        "Nouvelle section chronométrée détectée (%s = %.1f min vs %.1f min restantes) -> recalibrage du pacing !",
+                        raw_timer_lbl,
+                        page_allotted / 60.0,
+                        expected_left / 60.0,
+                    )
+
+        if need_calibrate:
+            form_start = time.monotonic()
+            section_step_index = 0
             chosen_allotted = page_allotted if page_allotted is not None else state.next_activity_allotted_sec
             state.next_activity_allotted_sec = None
             new_target, used_adaptive, safe_cap = compute_adaptive_target_sec(
@@ -4096,25 +4168,31 @@ def run_single_form(
                 fallback_min=min_dur,
                 fallback_max=max_dur,
             )
+            cur_prog, tot_prog = detect_question_progress(page)
             if used_adaptive and chosen_allotted is not None:
                 target_form_sec = new_target
                 live_deadline_mono = (form_start + chosen_allotted) if (is_live_timer and page_allotted is not None) else None
-                # Sur un examen long (ex. 40 min / 100-200 questions), répartit le pacing sur toute la durée au lieu de tout brûler sur les 6 premières questions
-                if target_form_sec > 300:
-                    estimated_steps = max(estimated_steps, int(target_form_sec / 18))
+                if tot_prog is not None and tot_prog >= len(blocks):
+                    estimated_steps = max(len(blocks), tot_prog - max(0, (cur_prog or 1) - 1))
+                elif chosen_allotted > 300:
+                    # Estime ~28s imparties par question si aucun compteur X/N n'est visible (ex. 45 min -> ~96 Q)
+                    estimated_steps = max(int(pacing_cfg.get("estimated_steps_per_form", 10)), int(chosen_allotted / 28))
                 src_desc = f"page {raw_timer_lbl!r}" if page_allotted is not None else "carte/intro"
                 logger.info(
-                    "Pacing adaptatif activé : temps imparti = %.0fs (%.1f min, source=%s, chrono=%s) -> durée cible = %.1fs (étapes est.=%d)%s.",
+                    "Pacing adaptatif activé : temps imparti = %.0fs (%.1f min, source=%s, chrono=%s) -> durée cible = %.1fs (%.1f min | étapes est.=%d)%s.",
                     chosen_allotted,
                     chosen_allotted / 60.0,
                     src_desc,
                     "oui" if live_deadline_mono is not None else "non",
                     target_form_sec,
+                    target_form_sec / 60.0,
                     estimated_steps,
                     f" (cap sécurité={safe_cap:.0f}s)" if safe_cap is not None else "",
                 )
             else:
                 live_deadline_mono = None
+                if tot_prog is not None and tot_prog >= len(blocks):
+                    estimated_steps = tot_prog
 
         visited_intro_counts.clear()
         idle_since = None
@@ -4176,6 +4254,7 @@ def run_single_form(
                 return False
 
             step_index += 1
+            section_step_index += 1
             image_base64 = capture_question_image_base64(
                 block.container, selectors, block_index=block.index, total_blocks=len(blocks)
             )
@@ -4193,10 +4272,10 @@ def run_single_form(
             elapsed_form = time.monotonic() - form_start
             remaining_form = max(0.0, target_form_sec - elapsed_form)
             remaining_blocks_on_page = len(pending_blocks) - block_pos + 1
-            remaining_est_steps = max(remaining_blocks_on_page, estimated_steps - step_index + 1)
+            remaining_est_steps = max(remaining_blocks_on_page, estimated_steps - section_step_index + 1)
             base_step_wait = remaining_form / remaining_est_steps
-            step_wait = max(1.0, base_step_wait * random.uniform(0.75, 1.25))
-            step_wait = min(step_wait, remaining_form, 40.0)
+            step_wait = max(1.0, base_step_wait * random.uniform(0.8, 1.2))
+            step_wait = min(step_wait, remaining_form, 45.0)
 
             try:
                 if block.kind == "fill_blank":

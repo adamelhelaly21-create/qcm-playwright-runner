@@ -51,7 +51,7 @@
       "min_ratio": 0.45,
       "max_ratio": 0.75,
       "min_sec": 45,
-      "max_sec": 900,
+      "max_sec": 5400,
       "safety_margin_sec": 20
     }
   },
